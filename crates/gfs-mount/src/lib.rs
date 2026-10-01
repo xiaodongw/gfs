@@ -59,7 +59,7 @@ pub mod trace;
 
 pub use cache::{BlobCache, CacheStats, Hydration};
 pub use client::SnapshotClient;
-pub use fs::{root_entry, FsConfig, FsStats, Gfs, GfsFilesystem};
+pub use fs::{root_entry, FsConfig, FsStats, Gfs, GfsFilesystem, ZeroMessageOpen};
 pub use gitdir::GitDirFacts;
 pub use host::{HostConfig, MountHost};
 pub use lease::{HealthState, LeaseHealth, LeaseMonitor};

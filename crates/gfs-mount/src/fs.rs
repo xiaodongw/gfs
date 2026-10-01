@@ -56,7 +56,7 @@ use std::ffi::OsStr;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -197,14 +197,49 @@ pub struct FsConfig {
   /// refused write is reported -- at `close`, not at `write(2)` -- and a
   /// program that ignores `close`'s result loses the bytes silently.
   pub writeback_cache: bool,
-  /// SPIKE (plans/20260924-2322-local-mode-universe-gap.md): answer `open`
-  /// with `ENOSYS`, so the kernel (5.1+) stops sending `open` and `release`
-  /// for the whole mount and opens every file with `FOPEN_KEEP_CACHE`. Reads
-  /// then arrive with no handle and are served by inode. Writes through a
-  /// descriptor opened this way are refused (`EBADF`); `create` still
-  /// returns a handle. Measures what the per-open round trips cost; not a
-  /// mode to run a workspace in.
-  pub zero_message_open: bool,
+  /// Whether `open` answers `ENOSYS`, so the kernel (5.1+) stops sending
+  /// `open` and `release` for every file on the connection and opens each
+  /// with `FOPEN_KEEP_CACHE` (plans/20261001-1858-lessons-from-peer-systems.md
+  /// Phase 2). Reads and writes then arrive with no handle and are served by
+  /// inode: overlay and `.git` files through a bounded descriptor cache, a
+  /// written row settled lazily, a removed file's content kept until the
+  /// kernel forgets the inode. See [`ZeroMessageOpen`] for when `Auto` picks
+  /// it.
+  pub zero_message_open: ZeroMessageOpen,
+  /// Answer `opendir` with `ENOSYS` too, under zero-message open: no
+  /// `opendir`/`releasedir` per directory, and every `readdir` rebuilds the
+  /// listing from the inode. Off by default -- a handle is what keeps a
+  /// listing's offsets stable while it is paged.
+  pub zero_message_opendir: bool,
+}
+
+/// When the kernel is told this filesystem has no `open`.
+///
+/// `Auto` picks it for a local-mode mount (ADR 0013, blobs served from
+/// memory) whose kernel did not offer passthrough to this daemon: passthrough
+/// needs `open` to register a backing file, and does strictly more. A
+/// server-mode mount keeps `open`, because the hydration budget refuses at
+/// `open` (ADR 0009) and a copy-up there reports a lost server at the file
+/// that needed it; its per-file cost is a fetch, not a round trip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ZeroMessageOpen {
+  #[default]
+  Auto,
+  On,
+  Off,
+}
+
+impl std::str::FromStr for ZeroMessageOpen {
+  type Err = String;
+  fn from_str(s: &str) -> Result<Self, String> {
+    match s {
+      "auto" => Ok(ZeroMessageOpen::Auto),
+      "on" | "true" => Ok(ZeroMessageOpen::On),
+      "off" | "false" => Ok(ZeroMessageOpen::Off),
+      other => Err(format!("unknown zero-message open {other:?} (auto, on, off)")),
+    }
+  }
 }
 
 impl Default for FsConfig {
@@ -259,7 +294,8 @@ impl Default for FsConfig {
       // turn it off to make a workload fit.
       hydration_budget_bytes: 1 << 30,
       writeback_cache: false,
-      zero_message_open: false,
+      zero_message_open: ZeroMessageOpen::Auto,
+      zero_message_opendir: false,
     }
   }
 }
@@ -514,6 +550,182 @@ impl BackingCache {
   }
 }
 
+/// Descriptors the zero-message read and write paths keep, keyed by inode.
+///
+/// Bounded, and that is the point: with no `release` the kernel never says
+/// a file is closed, and it may keep an inode cached for as long as it likes,
+/// so one descriptor per inode until `forget` is still unbounded -- a `cp -r`
+/// would run the daemon out of descriptors. A miss reopens the file by its
+/// path (an `openat`, a few microseconds). Base blobs are not here: local mode
+/// serves them from memory.
+pub const UNOPENED_DESCRIPTORS: usize = 256;
+/// Descriptors parked on `.git` inodes whose name a rename or unlink took,
+/// and the bytes they may pin on disk. The kernel forgets such an inode once
+/// its last descriptor or mapping goes (measured on 5.4: the parked count
+/// returns to zero at `close`), so these hold only what a reader still has
+/// open -- but Git's lockfile protocol replaces a 154 MB `.git/index` on
+/// universe at every write of it, and a long-lived reader must not be able
+/// to pin one per write.
+const PARKED_GIT_FILES: usize = 64;
+const PARKED_GIT_BYTES: u64 = 512 << 20;
+/// Content files kept past their row for an inode the kernel still holds.
+const DEFERRED_CONTENT: usize = 4096;
+/// How often written rows are settled on a mount with no `release`.
+pub const SETTLE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What a cached unopened descriptor reads: an overlay content file, or the
+/// real `.git` file at the inode's path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backed {
+  Content(u64),
+  Git,
+}
+
+#[derive(Debug, Default)]
+struct DescriptorLru {
+  tick: u64,
+  entries: HashMap<u64, (u64, Backed, bool, Arc<std::fs::File>)>,
+  order: BTreeMap<u64, u64>,
+}
+
+impl DescriptorLru {
+  /// The descriptor for `ino`, if it still reads what the record says and
+  /// can write when the caller must.
+  fn get(&mut self, ino: u64, backed: Backed, write: bool) -> Option<Arc<std::fs::File>> {
+    let (tick, held, writable, file) = self.entries.get_mut(&ino)?;
+    if *held != backed || (write && !*writable) {
+      return None;
+    }
+    self.order.remove(tick);
+    self.tick += 1;
+    *tick = self.tick;
+    self.order.insert(self.tick, ino);
+    Some(Arc::clone(file))
+  }
+
+  fn insert(&mut self, ino: u64, backed: Backed, writable: bool, file: Arc<std::fs::File>) {
+    self.remove(ino);
+    while self.entries.len() >= UNOPENED_DESCRIPTORS {
+      let Some((_, oldest)) = self.order.pop_first() else {
+        break;
+      };
+      self.entries.remove(&oldest);
+    }
+    self.tick += 1;
+    self.order.insert(self.tick, ino);
+    self.entries.insert(ino, (self.tick, backed, writable, file));
+  }
+
+  fn remove(&mut self, ino: u64) -> Option<(Backed, Arc<std::fs::File>)> {
+    let (tick, backed, _, file) = self.entries.remove(&ino)?;
+    self.order.remove(&tick);
+    Some((backed, file))
+  }
+
+  fn clear(&mut self) {
+    self.entries.clear();
+    self.order.clear();
+  }
+}
+
+/// `.git` files whose name was taken while the kernel held their inode: the
+/// descriptor serves that inode until `forget`, so it reads the bytes it
+/// had, never the file that replaced it.
+#[derive(Debug, Default)]
+struct ParkedGit {
+  seq: u64,
+  bytes: u64,
+  files: HashMap<u64, (u64, u64, Arc<std::fs::File>)>,
+  order: BTreeMap<u64, u64>,
+  warned: bool,
+}
+
+impl ParkedGit {
+  fn get(&self, ino: u64) -> Option<Arc<std::fs::File>> {
+    self.files.get(&ino).map(|(_, _, file)| Arc::clone(file))
+  }
+
+  fn park(&mut self, ino: u64, file: Arc<std::fs::File>) {
+    self.remove(ino);
+    let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    while !self.files.is_empty()
+      && (self.files.len() >= PARKED_GIT_FILES || self.bytes + bytes > PARKED_GIT_BYTES)
+    {
+      if !self.warned {
+        self.warned = true;
+        tracing::warn!(
+          files = self.files.len(),
+          bytes = self.bytes,
+          "too many replaced .git files are still held by the kernel; the oldest is \
+           let go, and reading it through an old descriptor now fails (ESTALE)"
+        );
+      }
+      let Some((_, oldest)) = self.order.pop_first() else {
+        break;
+      };
+      if let Some((_, size, _)) = self.files.remove(&oldest) {
+        self.bytes -= size;
+      }
+    }
+    self.seq += 1;
+    self.order.insert(self.seq, ino);
+    self.bytes += bytes;
+    self.files.insert(ino, (self.seq, bytes, file));
+  }
+
+  fn remove(&mut self, ino: u64) {
+    if let Some((seq, size, _)) = self.files.remove(&ino) {
+      self.order.remove(&seq);
+      self.bytes -= size;
+    }
+  }
+}
+
+/// Overlay content files no row names, kept because a live inode reads them.
+#[derive(Debug, Default)]
+struct DeferredContent {
+  seq: u64,
+  ids: HashMap<u64, u64>,
+  order: BTreeMap<u64, u64>,
+  warned: bool,
+}
+
+impl DeferredContent {
+  /// Keep `id`; returns what the bound evicted, for the caller to remove.
+  fn keep(&mut self, id: u64) -> Vec<u64> {
+    let mut evicted = Vec::new();
+    while self.ids.len() >= DEFERRED_CONTENT {
+      let Some((_, oldest)) = self.order.pop_first() else {
+        break;
+      };
+      self.ids.remove(&oldest);
+      evicted.push(oldest);
+    }
+    if !evicted.is_empty() && !self.warned {
+      self.warned = true;
+      tracing::warn!(
+        kept = self.ids.len(),
+        "too many removed files are still held by the kernel; the oldest content is \
+         deleted, and reading it through an old descriptor now fails"
+      );
+    }
+    self.seq += 1;
+    self.order.insert(self.seq, id);
+    self.ids.insert(id, self.seq);
+    evicted
+  }
+
+  fn take(&mut self, id: u64) -> bool {
+    match self.ids.remove(&id) {
+      Some(seq) => {
+        self.order.remove(&seq);
+        true
+      }
+      None => false,
+    }
+  }
+}
+
 /// The two replies that can carry a backing id.
 trait OpenReply: Sync {
   fn open_backing(&self, fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<fuser::BackingId>;
@@ -650,6 +862,19 @@ pub struct Gfs {
   backings: Mutex<BackingCache>,
   writers: Mutex<HashMap<u64, (usize, Arc<std::fs::File>)>>,
   writer_count: AtomicUsize,
+  /// Zero-message open as `init` resolved it ([`ZeroMessageOpen`]), and
+  /// zero-message `opendir` with it. Fixed for the connection.
+  zero_message: AtomicBool,
+  zero_message_dirs: AtomicBool,
+  /// The zero-message paths' state, all of it tied to the kernel's `forget`
+  /// rather than to `release` (EdenFS's inode lifetime): the descriptor
+  /// cache, the parked `.git` victims, and the content files kept past
+  /// their rows. Lock order: `deferred` before `inodes`.
+  unopened: Mutex<DescriptorLru>,
+  parked: Mutex<ParkedGit>,
+  deferred: Mutex<DeferredContent>,
+  /// Settled rows not yet offered to [`Gfs::reference_base`].
+  candidates: Mutex<Vec<OverlayEntry>>,
   /// Every request the kernel sent, for `gfs inspect --trace`.
   pub trace: Arc<crate::trace::RequestTrace>,
 }
@@ -703,8 +928,252 @@ impl Gfs {
       backings: Mutex::new(BackingCache::default()),
       writers: Mutex::new(HashMap::new()),
       writer_count: AtomicUsize::new(0),
+      zero_message: AtomicBool::new(false),
+      zero_message_dirs: AtomicBool::new(false),
+      unopened: Mutex::new(DescriptorLru::default()),
+      parked: Mutex::new(ParkedGit::default()),
+      deferred: Mutex::new(DeferredContent::default()),
+      candidates: Mutex::new(Vec::new()),
       trace: Arc::default(),
     })
+  }
+
+  /// Whether the kernel was told this filesystem has no `open` (resolved at
+  /// `init`; see [`ZeroMessageOpen`]).
+  pub fn zero_message_open(&self) -> bool {
+    self.zero_message.load(Ordering::Relaxed)
+  }
+
+  fn zero_message_dirs(&self) -> bool {
+    self.zero_message_dirs.load(Ordering::Relaxed)
+  }
+
+  /// What the zero-message paths hold right now: cached descriptors, parked
+  /// `.git` victims, and content files kept past their rows.
+  pub fn unopened_state(&self) -> (usize, usize, usize) {
+    (
+      self.unopened.lock().expect("unopened descriptors").entries.len(),
+      self.parked.lock().expect("parked descriptors").files.len(),
+      self.deferred.lock().expect("deferred content").ids.len(),
+    )
+  }
+
+  /// A descriptor on overlay content `id` for inode `ino`, from the cache or
+  /// opened now. Read-write: content files are the daemon's own.
+  fn content_descriptor(&self, ino: u64, id: u64) -> Result<Arc<std::fs::File>, Errno> {
+    if let Some(file) = self
+      .unopened
+      .lock()
+      .expect("unopened descriptors")
+      .get(ino, Backed::Content(id), true)
+    {
+      return Ok(file);
+    }
+    let file = Arc::new(
+      self
+        .overlay()
+        .content_store()
+        .open_write(id)
+        .map_err(|e| errno_of_overlay(&e))?,
+    );
+    self
+      .unopened
+      .lock()
+      .expect("unopened descriptors")
+      .insert(ino, Backed::Content(id), true, Arc::clone(&file));
+    Ok(file)
+  }
+
+  /// A descriptor on the real `.git` file behind `record`: the one parked on
+  /// the inode when its name was taken, else the cache's, else opened by
+  /// path. Never the file at the path when the path now names another inode
+  /// -- that would serve the replacement's bytes to a reader of the original.
+  fn git_descriptor(&self, record: &Record, write: bool) -> Result<Arc<std::fs::File>, Errno> {
+    if let Some(file) = self.parked.lock().expect("parked descriptors").get(record.ino) {
+      return Ok(file);
+    }
+    let named = self.inodes.lock().expect("inode table").ino_of_path(&record.path);
+    if named != Some(record.ino) {
+      return Err(Errno::ESTALE);
+    }
+    if let Some(file) = self
+      .unopened
+      .lock()
+      .expect("unopened descriptors")
+      .get(record.ino, Backed::Git, write)
+    {
+      return Ok(file);
+    }
+    let rel = git_rel(&record.path).ok_or(Errno::ESTALE)?;
+    let real = self.git.real(rel);
+    // Read-write when the file allows it, so one descriptor serves both; a
+    // loose object or a pack is 0444 and is only ever read.
+    let (file, writable) = match std::fs::OpenOptions::new().read(true).write(true).open(&real) {
+      Ok(file) => (file, true),
+      Err(_) if !write => (std::fs::File::open(&real).map_err(|e| errno_io(&e))?, false),
+      Err(e) => return Err(errno_io(&e)),
+    };
+    let file = Arc::new(file);
+    self
+      .unopened
+      .lock()
+      .expect("unopened descriptors")
+      .insert(record.ino, Backed::Git, writable, Arc::clone(&file));
+    Ok(file)
+  }
+
+  /// The inode the kernel holds at `path` in `.git`, when a rename or unlink
+  /// is about to take its name: the descriptor to park on it, from the cache
+  /// if there is one (`None` for the file means: open it before the
+  /// operation). Only regular files; only under zero-message open, where
+  /// nothing else would keep the original reachable.
+  fn git_victim(&self, path: &BytePath) -> Option<(u64, Option<Arc<std::fs::File>>)> {
+    if !self.zero_message_open() {
+      return None;
+    }
+    let ino = {
+      let table = self.inodes.lock().expect("inode table");
+      let ino = table.ino_of_path(path)?;
+      let record = table.get(ino)?;
+      if !(table.is_held(ino) && record.node.is_git() && record.node.is_regular_file()) {
+        return None;
+      }
+      ino
+    };
+    let cached = match self.unopened.lock().expect("unopened descriptors").remove(ino) {
+      Some((Backed::Git, file)) => Some(file),
+      _ => None,
+    };
+    Some((ino, cached))
+  }
+
+  fn park_git(&self, ino: u64, file: Arc<std::fs::File>) {
+    self.parked.lock().expect("parked descriptors").park(ino, file);
+  }
+
+  /// The kernel let go of an inode: drop what was kept for it. Its written
+  /// row is settled, its cached and parked descriptors close, and content no
+  /// row names any more is removed once no other live inode reads it.
+  fn forgotten(&self, record: Record) {
+    self.unopened.lock().expect("unopened descriptors").remove(record.ino);
+    self.parked.lock().expect("parked descriptors").remove(record.ino);
+    let Node::Overlay(entry) = &record.node else {
+      return;
+    };
+    let Some(id) = entry.content.local_id() else {
+      return;
+    };
+    let overlay = self.overlay();
+    match overlay.settle_one(id) {
+      Ok(settled) => self.note_settled(settled),
+      Err(e) => tracing::warn!(error = %e, "settling a written row at forget failed"),
+    }
+    let release = {
+      let mut deferred = self.deferred.lock().expect("deferred content");
+      let held = self.inodes.lock().expect("inode table").holds_content(id);
+      !held && deferred.take(id)
+    };
+    if release {
+      let _ = overlay.content_store().remove(id);
+    }
+  }
+
+  /// Decide what happens to content files the overlay released: kept while
+  /// a live inode reads them, removed otherwise.
+  fn reap_released(&self) {
+    let overlay = self.overlay();
+    let released = overlay.take_released();
+    if released.is_empty() {
+      return;
+    }
+    let mut doomed = Vec::new();
+    {
+      let mut deferred = self.deferred.lock().expect("deferred content");
+      let table = self.inodes.lock().expect("inode table");
+      for id in released {
+        if table.holds_content(id) {
+          doomed.extend(deferred.keep(id));
+        } else {
+          doomed.push(id);
+        }
+      }
+    }
+    if doomed.len() <= 64 {
+      for id in doomed {
+        let _ = overlay.content_store().remove(id);
+      }
+      return;
+    }
+    // A re-pin after a checkout releases tens of thousands: off the caller.
+    let store = overlay.content_store().clone();
+    let _ = std::thread::Builder::new()
+      .name("gfs-content-release".to_owned())
+      .spawn(move || {
+        for id in doomed {
+          let _ = store.remove(id);
+        }
+      });
+  }
+
+  /// Commit the rows writes moved ahead of the journal, for a consumer of
+  /// the journal (status, commit, export, fsmonitor, a re-pin). Every row is
+  /// already right in memory; this is what makes it durable without an
+  /// `fsync` or a `release`.
+  ///
+  /// The settled rows are offered to [`Gfs::reference_base_later`] in the
+  /// background, as `release` offered them: the fsmonitor answer does not
+  /// depend on them, and after a checkout the hashing is seconds.
+  pub async fn settle_journal(self: &Arc<Self>) {
+    self.settle_rows().await;
+    let candidates = std::mem::take(&mut *self.candidates.lock().expect("reference candidates"));
+    for entry in candidates {
+      self.reference_base_later(entry);
+    }
+  }
+
+  /// [`Gfs::settle_journal`], waiting for the offers: for a consumer that
+  /// compares rows with a commit (status, a commit plan, a switch's carry
+  /// plan), which must see a file written back to its base's bytes as the
+  /// reference `release` would have made it.
+  pub async fn settle_and_reference(self: &Arc<Self>) {
+    self.settle_rows().await;
+    self.offer_settled().await;
+  }
+
+  async fn settle_rows(&self) {
+    let overlay = self.overlay();
+    match tokio::task::spawn_blocking(move || overlay.settle()).await {
+      Ok(Ok(settled)) => self.note_settled(settled),
+      Ok(Err(e)) => tracing::warn!(error = %e, "settling written rows failed"),
+      Err(e) => tracing::warn!("the settle task failed: {e}"),
+    }
+  }
+
+  /// One pass of the periodic sweep: settle written rows, offer each to
+  /// [`Gfs::reference_base_later`] (what `release` did for a written file),
+  /// and reap released content.
+  /// The periodic sweep, every [`SETTLE_INTERVAL`] while the filesystem
+  /// lives, on a mount whose kernel sends no `release`: the bound on how far
+  /// the journal can fall behind the content files, and the trigger for
+  /// [`Gfs::reference_base_later`] that `release` was.
+  pub async fn run_settle_sweep(fs: std::sync::Weak<Gfs>) {
+    let mut ticks = tokio::time::interval(SETTLE_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticks.tick().await;
+    loop {
+      ticks.tick().await;
+      let Some(fs) = fs.upgrade() else {
+        return;
+      };
+      if fs.zero_message_open() {
+        fs.sweep().await;
+      }
+    }
+  }
+
+  async fn sweep(self: &Arc<Self>) {
+    self.settle_and_reference().await;
+    self.reap_released();
   }
 
   /// The daemon rewrote a regular file under the mount without going through
@@ -712,11 +1181,18 @@ impl Gfs {
   /// new generation so the kernel replaces the inode rather than trusting
   /// the size it cached (writeback cache, see `Record::generation`).
   pub fn rewrote_behind_kernel(&self, path: &BytePath) -> Option<crate::inode::StaleEntry> {
-    self
+    let stale = self
       .inodes
       .lock()
       .expect("inode table")
-      .rewritten_behind_kernel(path)
+      .rewritten_behind_kernel(path)?;
+    // A cached descriptor may hold the file the rewrite replaced.
+    self
+      .unopened
+      .lock()
+      .expect("unopened descriptors")
+      .remove(stale.ino);
+    Some(stale)
   }
 
   /// Whether the kernel is serving opens from backing files on this mount.
@@ -763,11 +1239,18 @@ impl Gfs {
     };
     // The inode table first, and under both locks, so no lookup can resolve
     // against the new commit and then be recorded against the old root.
-    let mut inodes = self.inodes.lock().expect("inode table");
-    let mut slot = self.pinned.write().expect("pinned commit");
-    inodes.seed(&pinned.overlay.entries());
-    *slot = Arc::new(pinned);
-    inodes.repin(root)
+    let stale = {
+      let mut inodes = self.inodes.lock().expect("inode table");
+      let mut slot = self.pinned.write().expect("pinned commit");
+      inodes.seed(&pinned.overlay.entries());
+      *slot = Arc::new(pinned);
+      inodes.repin(root)
+    };
+    // The re-seed replaced `.git` files behind every cached descriptor, and
+    // the rebind released the content no carried row keeps.
+    self.unopened.lock().expect("unopened descriptors").clear();
+    self.reap_released();
+    stale
   }
 
   pub fn stats(&self) -> FsStats {
@@ -1217,6 +1700,79 @@ impl Gfs {
   /// listing (see [`Gfs::base_listing`]), so there are no pages left to
   /// stream, and a complete `children` is what keeps every child's offset
   /// fixed for the life of the handle.
+  /// A directory's listing state, before anything is listed: what `opendir`
+  /// stores behind a handle, and what a handle-less `readdir` builds.
+  fn dir_state(&self, record: &Record) -> Result<DirState, Errno> {
+    let mut state = DirState {
+      path: record.path.clone(),
+      children: Vec::new(),
+      complete: false,
+      git_pending: None,
+    };
+    match &record.node {
+      Node::Git(meta) => {
+        if !meta.is_dir() {
+          return Err(Errno::ENOTDIR);
+        }
+        // The real listing is deferred to `fill_directory`, where it runs on
+        // a blocking worker rather than on this event-loop thread.
+        let rel = git_rel(&record.path)
+          .map(<[u8]>::to_vec)
+          .ok_or(Errno::ESTALE)?;
+        state.git_pending = Some(rel);
+      }
+      Node::Odb(node) => {
+        if !node.is_dir() {
+          return Err(Errno::ENOTDIR);
+        }
+        // The projection's tree is interned in memory, so this is a map walk,
+        // not disk.
+        let rel = git_rel(&record.path)
+          .and_then(odb_rel)
+          .unwrap_or_default()
+          .to_vec();
+        state.children = self
+          .git
+          .odb_children(&rel)
+          .into_iter()
+          .map(|(name, node)| Child::Odb { name, node })
+          .collect();
+        state.complete = true;
+      }
+      // A created directory shadows the base; `fill_directory` checks the
+      // mask itself before touching the base listing.
+      Node::Overlay(entry) if entry.kind.is_dir() => {}
+      Node::Overlay(_) => return Err(Errno::ENOTDIR),
+      Node::Base(entry) => match entry.kind {
+        // A submodule is an empty directory that lists successfully rather than
+        // erroring, which is what DESIGN.md section 8.2 specifies.
+        EntryKind::Gitlink => state.complete = true,
+        EntryKind::Directory => {
+          // The root carries `.git` as its first child, so the offset of
+          // every other entry stays the same no matter how the listing pages.
+          // Appending it last would require exhausting the listing before the
+          // first entry could be emitted. The meta is a placeholder a
+          // directory always satisfies; lookup and getattr re-stat.
+          if record.ino == ROOT_INO {
+            state.children.push(Child::Git {
+              name: GIT_DIR_NAME.as_bytes().to_vec(),
+              meta: GitMeta {
+                kind: fuser::FileType::Directory,
+                size: 0,
+                perm: 0o755,
+                nlink: 2,
+                mtime: std::time::UNIX_EPOCH,
+                ctime: std::time::UNIX_EPOCH,
+              },
+            });
+          }
+        }
+        _ => return Err(Errno::ENOTDIR),
+      },
+    }
+    Ok(state)
+  }
+
   async fn fill_directory(&self, state: &mut DirState) -> Result<(), GfsError> {
     // A passthrough directory lists once, from the real disk, on a blocking
     // worker. `.git` directories are small; there is nothing to page.
@@ -1317,13 +1873,14 @@ impl Gfs {
   /// one attached to every metadata lookup would usually expire unused; and when
   /// the blob is already cached, no ticket -- and no round trip -- is needed at
   /// all, which is what makes a warm reopen free.
-  /// SPIKE: a `read` with no handle, under [`FsConfig::zero_message_open`].
+  /// A `read` with no handle, under zero-message open.
   ///
-  /// The kernel opened the file without asking, so the state `open` would
-  /// have built is built here, per request, from the inode alone. Base bytes
-  /// come from the same place `open` gets them (memory in local mode, the
-  /// cache otherwise); overlay and `.git` files are reopened per request,
-  /// which is fine for measuring reads of the pinned tree and nothing else.
+  /// The kernel opened the file without asking, so what `open` would have
+  /// built is found here from the inode alone. Base bytes come from the same
+  /// place `open` gets them (memory in local mode, the cache otherwise);
+  /// overlay and `.git` files through [`Gfs::content_descriptor`] and
+  /// [`Gfs::git_descriptor`]. The record is the inode's, not the path's: an
+  /// unlinked or renamed-over file keeps reading the content it had.
   async fn read_unopened(&self, ino: u64, offset: u64, size: u32, reply: fuser::ReplyData) {
     let Some(record) = self.record(ino) else {
       return reply.error(Errno::ESTALE);
@@ -1349,7 +1906,7 @@ impl Gfs {
     let file = if let Some(oid) = base_oid {
       match self.open_blob(&blob_path(&record), &oid).await {
         Ok(OpenedBlob::Memory(bytes)) => return reply.data(&bytes[range(bytes.len())]),
-        Ok(OpenedBlob::File(file)) => file,
+        Ok(OpenedBlob::File(file)) => Arc::new(file),
         Err(e) => return reply.error(errno_of(&e)),
       }
     } else {
@@ -1358,19 +1915,36 @@ impl Gfs {
           let Some(id) = entry.content.local_id() else {
             return reply.error(Errno::EIO);
           };
-          match self.overlay().content_store().open_read(id) {
+          match self.content_descriptor(ino, id) {
             Ok(file) => file,
-            Err(e) => return reply.error(errno_of_overlay(&e)),
+            Err(errno) => return reply.error(errno),
           }
         }
-        Node::Git(_) => {
-          let Some(rel) = git_rel(&record.path) else {
-            return reply.error(Errno::ESTALE);
-          };
-          match std::fs::File::open(self.git.real(rel)) {
+        Node::Git(meta) if meta.kind == fuser::FileType::RegularFile => {
+          match self.git_descriptor(&record, false) {
             Ok(file) => file,
-            Err(e) => return reply.error(errno_io(&e)),
+            Err(errno) => return reply.error(errno),
           }
+        }
+        Node::Git(_) => return reply.error(Errno::EISDIR),
+        Node::Odb(OdbNode::File { path, .. }) => {
+          // The projection is read block-wise from the shared store, with or
+          // without a handle.
+          let Some(store) = self.git.store().cloned() else {
+            return reply.error(Errno::EIO);
+          };
+          return match store.read(path, offset, size).await {
+            Ok((bytes, cost)) => {
+              self.git.counters().add(&cost);
+              self.bump(|s| {
+                s.reads += 1;
+                s.read_bytes += bytes.len() as u64;
+              });
+              reply.data(&bytes)
+            }
+            Err(e) if e.code == ErrorCode::FailedPrecondition => reply.error(Errno::ESTALE),
+            Err(_) => reply.error(Errno::EIO),
+          };
         }
         _ => return reply.error(Errno::EIO),
       }
@@ -1388,9 +1962,10 @@ impl Gfs {
     }
   }
 
-  /// PHASE C: a `write` with no handle, under [`FsConfig::zero_message_open`].
-  /// Handle writes to unopened files by finding the inode state, copying up
-  /// if needed, and writing to the appropriate location.
+  /// A `write` with no handle, under zero-message open: `.git` files are
+  /// written in place, everything else is copied up (once) and written into
+  /// its content file. The row's size and mtime move in memory and are
+  /// settled lazily ([`Gfs::settle_journal`], `fsync`, `forget`, the sweep).
   async fn write_unopened(&self, ino: u64, offset: u64, data: &[u8], reply: fuser::ReplyWrite) {
     let Some(record) = self.record(ino) else {
       return reply.error(Errno::ESTALE);
@@ -1401,18 +1976,12 @@ impl Gfs {
       if meta.kind != fuser::FileType::RegularFile {
         return reply.error(Errno::EISDIR);
       }
-      let Some(rel) = git_rel(&record.path).map(<[u8]>::to_vec) else {
-        return reply.error(Errno::ESTALE);
+      let file = match self.git_descriptor(&record, true) {
+        Ok(file) => file,
+        Err(errno) => return reply.error(errno),
       };
-      let git = Arc::clone(&self.git);
       let data = data.to_vec();
-      match tokio::task::spawn_blocking(move || {
-        let file = std::fs::OpenOptions::new()
-          .write(true)
-          .open(git.real(&rel))?;
-        file.write_at(&data, offset)
-      })
-      .await
+      match tokio::task::spawn_blocking(move || file.write_at(&data, offset)).await
       {
         Ok(Ok(n)) => {
           self.bump(|s| {
@@ -1435,6 +2004,52 @@ impl Gfs {
       return reply.error(Errno::EROFS);
     }
 
+    // An inode whose name now belongs to another file -- unlinked, renamed
+    // over -- writes into the content it reads, which no row names: copying
+    // up by path would write into the file that took the name.
+    if let Node::Overlay(entry) = &record.node {
+      if let Some(id) = entry.content.local_id() {
+        let named = self
+          .overlay()
+          .get(&record.path)
+          .filter(|row| row.present)
+          .and_then(|row| row.content.local_id());
+        if named != Some(id) {
+          let file = match self.content_descriptor(ino, id) {
+            Ok(file) => file,
+            Err(errno) => return reply.error(errno),
+          };
+          let overlay = self.overlay();
+          let data = data.to_vec();
+          return match self
+            .mutation(move || overlay.write_content(id, &file, offset, &data))
+            .await
+          {
+            Ok(written) => {
+              self.bump(|s| {
+                s.writes += 1;
+                s.written_bytes += written as u64;
+              });
+              let grown = OverlayEntry {
+                size: entry.size.max(offset.saturating_add(written as u64)),
+                ..(**entry).clone()
+              };
+              self
+                .inodes
+                .lock()
+                .expect("inode table")
+                .refresh(ino, Node::Overlay(Box::new(grown)));
+              reply.written(written as u32)
+            }
+            Err(e) => {
+              self.bump(|s| s.errors += 1);
+              reply.error(errno_of_overlay(&e))
+            }
+          };
+        }
+      }
+    }
+
     // Handle base and overlay files via copy-up and overlay write.
     match self.copy_up(&record, false).await {
       Ok(entry) => {
@@ -1442,7 +2057,7 @@ impl Gfs {
           return reply.error(Errno::EIO);
         };
         let _claim = WriteClaim::new(self.overlay(), id);
-        match self.overlay().content_store().open_write(id) {
+        match self.content_descriptor(ino, id) {
           Ok(file) => {
             let overlay = self.overlay();
             let data = data.to_vec();
@@ -1483,13 +2098,58 @@ impl Gfs {
               }
             }
           }
-          Err(e) => reply.error(errno_of_overlay(&e)),
+          Err(errno) => reply.error(errno),
         }
       }
       Err(e) => {
         self.bump(|s| s.errors += 1);
         reply.error(errno_of(&e));
       }
+    }
+  }
+
+  /// An `fsync` with no handle, under zero-message open: the file the inode
+  /// reads (a `.git` file is synced and nothing else, as with a handle), then
+  /// for an overlay file the content published since the last sync and the
+  /// journal, in that order.
+  async fn fsync_unopened(&self, ino: u64, reply: fuser::ReplyEmpty) {
+    let Some(record) = self.record(ino) else {
+      return reply.error(Errno::ESTALE);
+    };
+    let (file, journal) = match &record.node {
+      Node::Git(meta) if meta.kind == fuser::FileType::RegularFile => {
+        match self.git_descriptor(&record, false) {
+          Ok(file) => (Some(file), false),
+          Err(errno) => return reply.error(errno),
+        }
+      }
+      Node::Git(_) | Node::Odb(_) => return reply.ok(),
+      Node::Overlay(entry) => match entry.content.local_id() {
+        Some(id) => match self.content_descriptor(ino, id) {
+          Ok(file) => (Some(file), true),
+          Err(errno) => return reply.error(errno),
+        },
+        None => (None, true),
+      },
+      Node::Base(_) => (None, true),
+    };
+    let overlay = self.overlay();
+    let result = tokio::task::spawn_blocking(move || {
+      if let Some(file) = file {
+        file
+          .sync_all()
+          .map_err(|e| OverlayError::io(format!("syncing {e}")))?;
+      }
+      if journal {
+        overlay.sync()?;
+      }
+      Ok::<_, OverlayError>(())
+    })
+    .await;
+    match result {
+      Ok(Ok(())) => reply.ok(),
+      Ok(Err(e)) => reply.error(errno_of_overlay(&e)),
+      Err(_) => reply.error(Errno::EIO),
     }
   }
 
@@ -1932,56 +2592,90 @@ impl Gfs {
   /// Only a file whose size already matches the base's is hashed, which is
   /// what keeps an ordinary edit from paying for it.
   fn reference_base_later(self: &Arc<Self>, entry: OverlayEntry) {
-    if self.config.zero_message_open {
-      return;
-    }
-    let (Some(id), Some(base)) = (entry.content.local_id(), entry.base.as_ref()) else {
-      return;
-    };
-    if entry.renamed_from.is_some()
-      || !matches!(entry.kind, OverlayKind::Regular | OverlayKind::Executable)
-      || entry.size != base.size
-    {
+    if !may_reference_base(&entry) {
       return;
     }
     let fs = Arc::clone(self);
-    tokio::spawn(async move {
-      let overlay = fs.overlay();
-      let algorithm = fs.pinned().client.binding().algorithm;
-      let file = overlay.content_store().path_of(id).to_path_buf();
-      let size = entry.size;
-      let hashed = tokio::task::spawn_blocking(move || {
-        let mut file = std::fs::File::open(file)
-          .map_err(|e| gfs_overlay::OverlayError::io(format!("reopening content: {e}")))?;
-        gfs_overlay::hash::blob_oid_of_file(algorithm, &mut file, size)
+    tokio::spawn(async move { fs.reference_base(entry).await });
+  }
+
+  /// [`Gfs::reference_base_later`], awaited.
+  async fn reference_base(self: &Arc<Self>, entry: OverlayEntry) {
+    let Some(id) = entry.content.local_id() else {
+      return;
+    };
+    if !may_reference_base(&entry) {
+      return;
+    }
+    let overlay = self.overlay();
+    let algorithm = self.pinned().client.binding().algorithm;
+    let file = overlay.content_store().path_of(id).to_path_buf();
+    let size = entry.size;
+    let hashed = tokio::task::spawn_blocking(move || {
+      let mut file = std::fs::File::open(file)
+        .map_err(|e| gfs_overlay::OverlayError::io(format!("reopening content: {e}")))?;
+      gfs_overlay::hash::blob_oid_of_file(algorithm, &mut file, size)
+    })
+    .await;
+    let Ok(Ok(oid)) = hashed else {
+      return;
+    };
+    if entry.base.as_ref().map(|b| &b.oid) != Some(&oid) {
+      return;
+    }
+    let referenced = self
+      .mutation({
+        let overlay = Arc::clone(&overlay);
+        let entry = entry.clone();
+        let stats = Arc::clone(&self.stats);
+        move || {
+          let referenced = overlay.reference_base(id, &entry, &oid);
+          // Counted with the commit that freed the bytes, so a report that
+          // shows them gone shows the reference too.
+          if let Ok(Some(_)) = &referenced {
+            stats.lock().expect("fs stats").base_references += 1;
+          }
+          referenced
+        }
       })
       .await;
-      let Ok(Ok(oid)) = hashed else {
-        return;
-      };
-      if entry.base.as_ref().map(|b| &b.oid) != Some(&oid) {
-        return;
+    match referenced {
+      Ok(Some(row)) => {
+        // The record first, then the file: a reader that picked up the old
+        // row before this still finds the copy it names.
+        let path = row.path.clone();
+        self.republish(&path, row);
+        overlay.release_copy(id);
+        self.reap_released();
       }
-      let referenced = fs
-        .mutation({
-          let overlay = Arc::clone(&overlay);
-          let entry = entry.clone();
-          move || overlay.reference_base(id, &entry, &oid)
-        })
-        .await;
-      match referenced {
-        Ok(Some(row)) => {
-          // The record first, then the file: a reader that picked up the old
-          // row before this still finds the copy it names.
-          let path = row.path.clone();
-          fs.republish(&path, row);
-          overlay.release_copy(id);
-          fs.bump(|s| s.base_references += 1);
-        }
-        Ok(None) => {}
-        Err(e) => tracing::debug!(error = %e, "referencing a base blob failed"),
-      }
-    });
+      Ok(None) => {}
+      Err(e) => tracing::debug!(error = %e, "referencing a base blob failed"),
+    }
+  }
+
+  /// Rows a settle committed under zero-message open: each is what
+  /// `release` would have offered to [`Gfs::reference_base_later`], and is
+  /// offered by whoever settled next ([`Gfs::offer_settled`]).
+  fn note_settled(&self, rows: impl IntoIterator<Item = OverlayEntry>) {
+    if !self.zero_message_open() {
+      return;
+    }
+    let mut candidates = self.candidates.lock().expect("reference candidates");
+    candidates.extend(rows.into_iter().filter(may_reference_base));
+  }
+
+  /// Offer every settled row to [`Gfs::reference_base`], and wait: a
+  /// consumer that compares rows with a commit (status, a switch's carry
+  /// plan) must see a file written back to its base's bytes as the reference
+  /// `release` would have made it.
+  async fn offer_settled(self: &Arc<Self>) {
+    let candidates = std::mem::take(&mut *self.candidates.lock().expect("reference candidates"));
+    let mut offers = tokio::task::JoinSet::new();
+    for entry in candidates {
+      let fs = Arc::clone(self);
+      offers.spawn(async move { fs.reference_base(entry).await });
+    }
+    while offers.join_next().await.is_some() {}
   }
 
   fn republish(&self, path: &BytePath, entry: OverlayEntry) -> FileAttr {
@@ -2011,6 +2705,27 @@ impl Gfs {
 /// What is refused is *creating* one, since the resulting tree could not be
 /// checked out on any ordinary filesystem and the failure would surface on
 /// someone else's machine rather than at the write that caused it.
+/// Whether a written row could be its base's blob again: a regular file,
+/// copied, at its own path, the base's size. Only these are hashed.
+fn may_reference_base(entry: &OverlayEntry) -> bool {
+  entry.content.local_id().is_some()
+    && entry.renamed_from.is_none()
+    && matches!(entry.kind, OverlayKind::Regular | OverlayKind::Executable)
+    && entry.base.as_ref().is_some_and(|base| base.size == entry.size)
+}
+
+/// A descriptor on a `.git` file about to lose its name, to park on its
+/// inode: read-write when it allows it, as [`Gfs::git_descriptor`] opens.
+fn open_victim(real: &std::path::Path) -> Option<Arc<std::fs::File>> {
+  std::fs::OpenOptions::new()
+    .read(true)
+    .write(true)
+    .open(real)
+    .or_else(|_| std::fs::File::open(real))
+    .ok()
+    .map(Arc::new)
+}
+
 fn check_name(name: &[u8]) -> Result<(), Errno> {
   if name.len() > gfs_types::limits::MAX_NAME_BYTES {
     return Err(Errno::ENAMETOOLONG);
@@ -2170,31 +2885,25 @@ impl Filesystem for GfsFilesystem {
     // M3.2's `O_TRUNC` bullet exists to avoid -- and `std::fs::File::create` is
     // the single most common way an agent replaces a file.
     //
-    // With zero-message open enabled, the kernel never sends `open`, so
+    // With zero-message open, the kernel never sends `open`, so
     // `ATOMIC_O_TRUNC` cannot be used: `setattr(size = 0)` becomes the only
     // path, which the handler below is already careful not to fetch either.
     //
     // Requested rather than required: a kernel that refuses it still works, and
     // the `setattr(size = 0)` path below is careful not to fetch either.
-    if !self.fs.config.zero_message_open {
-      if config
-        .add_capabilities(fuser::InitFlags::FUSE_ATOMIC_O_TRUNC)
-        .is_err()
-      {
-        tracing::warn!(
-          "the kernel refused FUSE_ATOMIC_O_TRUNC; replacing a file will copy its \
-           old contents up before discarding them"
-        );
-      }
-    }
-    // Kernel passthrough: the kernel reads and writes a backing file the
-    // daemon registers at `open`, and no `read` or `write` request is made.
-    // Asked for only when the daemon holds the capability the backing ioctl
-    // demands, so a mount without it never pays a refused ioctl for a
-    // refusal it could have predicted.
-    if config
-      .capabilities()
-      .contains(fuser::InitFlags::FUSE_PASSTHROUGH)
+    //
+    // Kernel passthrough first, because it decides zero-message open: the
+    // kernel reads and writes a backing file the daemon registers at `open`,
+    // and no `read` or `write` request is made. Asked for only when the daemon
+    // holds the capability the backing ioctl demands, so a mount without it
+    // never pays a refused ioctl for a refusal it could have predicted, and
+    // never when zero-message open is forced on (no `open`, nothing to
+    // register at).
+    let mode = self.fs.config.zero_message_open;
+    if mode != ZeroMessageOpen::On
+      && config
+        .capabilities()
+        .contains(fuser::InitFlags::FUSE_PASSTHROUGH)
     {
       if !has_cap_sys_admin() {
         tracing::info!(
@@ -2211,6 +2920,36 @@ impl Filesystem for GfsFilesystem {
           .passthrough
           .store(PASSTHROUGH_OFFERED, Ordering::Relaxed);
       }
+    }
+    let passthrough = self.fs.passthrough.load(Ordering::Relaxed) == PASSTHROUGH_OFFERED;
+    let zero = match mode {
+      ZeroMessageOpen::On => true,
+      ZeroMessageOpen::Off => false,
+      ZeroMessageOpen::Auto => !passthrough && self.fs.client().serves_blobs_in_memory(),
+    };
+    self.fs.zero_message.store(zero, Ordering::Relaxed);
+    self
+      .fs
+      .zero_message_dirs
+      .store(zero && self.fs.config.zero_message_opendir, Ordering::Relaxed);
+    // Content no row names may still be read by inode; the filesystem
+    // removes it at `forget` instead.
+    self.fs.overlay().defer_releases(zero);
+    tracing::info!(
+      zero_message_open = zero,
+      zero_message_opendir = zero && self.fs.config.zero_message_opendir,
+      passthrough,
+      "file open mode"
+    );
+    if !zero
+      && config
+        .add_capabilities(fuser::InitFlags::FUSE_ATOMIC_O_TRUNC)
+        .is_err()
+    {
+      tracing::warn!(
+        "the kernel refused FUSE_ATOMIC_O_TRUNC; replacing a file will copy its \
+         old contents up before discarding them"
+      );
     }
     // Everything below trades daemon round trips for kernel-side state, and
     // each one is safe here for a reason worth writing down:
@@ -2345,12 +3084,15 @@ impl Filesystem for GfsFilesystem {
 
   fn forget(&self, req: &Request, ino: INodeNo, nlookup: u64) {
     let _span = self.span(Op::Forget, req, ino);
-    self
+    let forgotten = self
       .fs
       .inodes
       .lock()
       .expect("inode table")
       .forget(ino.0, nlookup);
+    if let Some(record) = forgotten {
+      self.fs.forgotten(record);
+    }
   }
 
   fn getattr(
@@ -2375,8 +3117,21 @@ impl Filesystem for GfsFilesystem {
           let Some(rel) = git_rel(&record.path).map(<[u8]>::to_vec) else {
             return reply.error(Errno::ESTALE);
           };
+          // An inode whose name a rename or unlink took is described by the
+          // descriptor parked on it, never by whatever the path names now.
+          let parked = fs.parked.lock().expect("parked descriptors").get(record.ino);
+          if parked.is_none() && fs.zero_message_open() {
+            let named = fs.inodes.lock().expect("inode table").ino_of_path(&record.path);
+            if named != Some(record.ino) {
+              return reply.error(Errno::ESTALE);
+            }
+          }
           let git = Arc::clone(&fs.git);
-          match tokio::task::spawn_blocking(move || git.stat(&rel)).await {
+          let stat = move || match parked {
+            Some(file) => file.metadata().map(|md| GitMeta::of(&md)),
+            None => git.stat(&rel),
+          };
+          match tokio::task::spawn_blocking(stat).await {
             Ok(Ok(meta)) => {
               let refreshed = {
                 let mut table = fs.inodes.lock().expect("inode table");
@@ -2463,7 +3218,7 @@ impl Filesystem for GfsFilesystem {
 
   fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: fuser::ReplyOpen) {
     let span = self.span(Op::Open, req, ino);
-    if self.fs.config.zero_message_open {
+    if self.fs.zero_message_open() {
       // The kernel records that this filesystem has no `open` and never sends
       // another (nor a `release`); see `FsConfig::zero_message_open`.
       return reply.error(Errno::ENOSYS);
@@ -2626,12 +3381,16 @@ impl Filesystem for GfsFilesystem {
           return reply.error(Errno::EROFS);
         }
         let git = Arc::clone(&fs.git);
+        // Under zero-message open the descriptor serves this inode's reads
+        // too, so it is always readable: the creating `open` may set any mode
+        // (Git writes objects 0444), which binds only later opens.
+        let readable = fs.zero_message_open();
         let created = tokio::task::spawn_blocking(move || {
           use std::os::unix::fs::OpenOptionsExt;
           let mut opts = std::fs::OpenOptions::new();
           let acc = flags & libc::O_ACCMODE;
           opts
-            .read(acc != libc::O_WRONLY)
+            .read(acc != libc::O_WRONLY || readable)
             .write(true)
             .truncate(flags & libc::O_TRUNC != 0)
             .mode(mode & !umask & 0o7777);
@@ -2646,6 +3405,32 @@ impl Filesystem for GfsFilesystem {
         })
         .await;
         return match created {
+          Ok(Ok((file, meta))) if fs.zero_message_open() => {
+            // No handle: the kernel will send no `release` for it. The
+            // descriptor goes to the bounded cache, where the writes that
+            // follow find it.
+            let record = fs
+              .inodes
+              .lock()
+              .expect("inode table")
+              .insert_lookup(path, Node::Git(meta));
+            let attr = fs.attr(&record);
+            // `write(true)` above, whatever the access mode.
+            fs.unopened.lock().expect("unopened descriptors").insert(
+              record.ino,
+              Backed::Git,
+              true,
+              Arc::new(file),
+            );
+            fs.bump(|s| s.lookups += 1);
+            reply.created(
+              &fs.config.git_ttl,
+              &attr,
+              generation(&record),
+              FileHandle(0),
+              fuser::FopenFlags::FOPEN_NOFLUSH,
+            )
+          }
           Ok(Ok((file, meta))) => {
             let record = fs
               .inodes
@@ -2707,6 +3492,31 @@ impl Filesystem for GfsFilesystem {
       let Some(id) = entry.content.local_id() else {
         return reply.error(Errno::EIO);
       };
+      if fs.zero_message_open() {
+        // No handle and no writer registration: no `release` will close
+        // either. Each write registers itself for its own length.
+        let record = fs
+          .inodes
+          .lock()
+          .expect("inode table")
+          .insert_lookup(path, Node::Overlay(Box::new(entry)));
+        let attr = fs.attr(&record);
+        fs.unopened.lock().expect("unopened descriptors").insert(
+          record.ino,
+          Backed::Content(id),
+          true,
+          Arc::new(file),
+        );
+        fs.bump(|s| s.lookups += 1);
+        fs.republish_parent(&parent);
+        return reply.created(
+          &fs.config.ttl,
+          &attr,
+          generation(&record),
+          FileHandle(0),
+          fuser::FopenFlags::FOPEN_NOFLUSH,
+        );
+      }
       // Released with the descriptor, at `release`.
       fs.overlay().writer_opened(id);
 
@@ -2766,7 +3576,7 @@ impl Filesystem for GfsFilesystem {
     let fs = Arc::clone(&self.fs);
     let state = fs.files.lock().expect("file handles").get(&fh.0).cloned();
     let Some(state) = state else {
-      if fs.config.zero_message_open && fh.0 == 0 {
+      if fs.zero_message_open() && fh.0 == 0 {
         return self.spawn(async move {
           let _span = span;
           fs.read_unopened(ino.0, offset, size, reply).await
@@ -2867,7 +3677,7 @@ impl Filesystem for GfsFilesystem {
     let fs = Arc::clone(&self.fs);
     let state = fs.files.lock().expect("file handles").get(&fh.0).cloned();
     let Some(state) = state else {
-      if fs.config.zero_message_open && fh.0 == 0 {
+      if fs.zero_message_open() && fh.0 == 0 {
         let data = data.to_vec();
         return self.spawn(async move {
           let _span = span;
@@ -2927,7 +3737,13 @@ impl Filesystem for GfsFilesystem {
           // file had when its name was removed, and a read through the same
           // descriptor stops short.
           if let Some(record) = fs.record(ino.0) {
-            match fs.overlay().get(&record.path) {
+            // Only the row that still names this content: after a rename
+            // over the path, the row there is another file's.
+            match fs
+              .overlay()
+              .get(&record.path)
+              .filter(|entry| entry.content.local_id() == Some(content_id))
+            {
               Some(entry) => {
                 fs.republish(&record.path, entry);
               }
@@ -3081,6 +3897,12 @@ impl Filesystem for GfsFilesystem {
     let span = self.span(Op::Fsync, req, _ino);
     let fs = Arc::clone(&self.fs);
     let state = fs.files.lock().expect("file handles").get(&fh.0).cloned();
+    if state.is_none() && fh.0 == 0 && fs.zero_message_open() {
+      return self.spawn(async move {
+        let _span = span;
+        fs.fsync_unopened(_ino.0, reply).await
+      });
+    }
     self.spawn(async move {
       let _span = span;
       // A passthrough descriptor syncs the real file and nothing else: Git's
@@ -3208,83 +4030,19 @@ impl Filesystem for GfsFilesystem {
 
   fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: fuser::ReplyOpen) {
     let _span = self.span(Op::Opendir, req, ino);
-    if self.fs.config.zero_message_open {
+    if self.fs.zero_message_dirs() {
       // The kernel records that this filesystem has no `opendir` and never sends
-      // another (nor a `releasedir`); readdir arrives with fh=0. See the init()
-      // comment on zero_message_open.
+      // another (nor a `releasedir`); readdir arrives with fh=0. See
+      // `FsConfig::zero_message_opendir`.
       return reply.error(Errno::ENOSYS);
     }
     let Some(record) = self.fs.record(ino.0) else {
       return reply.error(Errno::ESTALE);
     };
-    let mut state = DirState {
-      path: record.path.clone(),
-      children: Vec::new(),
-      complete: false,
-      git_pending: None,
+    let state = match self.fs.dir_state(&record) {
+      Ok(state) => state,
+      Err(errno) => return reply.error(errno),
     };
-    match &record.node {
-      Node::Git(meta) => {
-        if !meta.is_dir() {
-          return reply.error(Errno::ENOTDIR);
-        }
-        // The real listing is deferred to `fill_directory`, where it runs on
-        // a blocking worker rather than on this event-loop thread.
-        let Some(rel) = git_rel(&record.path).map(<[u8]>::to_vec) else {
-          return reply.error(Errno::ESTALE);
-        };
-        state.git_pending = Some(rel);
-      }
-      Node::Odb(node) => {
-        if !node.is_dir() {
-          return reply.error(Errno::ENOTDIR);
-        }
-        // The projection's tree is interned in memory, so this is a map walk,
-        // not disk.
-        let rel = git_rel(&record.path)
-          .and_then(odb_rel)
-          .unwrap_or_default()
-          .to_vec();
-        state.children = self
-          .fs
-          .git
-          .odb_children(&rel)
-          .into_iter()
-          .map(|(name, node)| Child::Odb { name, node })
-          .collect();
-        state.complete = true;
-      }
-      // A created directory shadows the base; `fill_directory` checks the
-      // mask itself before touching the base listing.
-      Node::Overlay(entry) if entry.kind.is_dir() => {}
-      Node::Overlay(_) => return reply.error(Errno::ENOTDIR),
-      Node::Base(entry) => match entry.kind {
-        // A submodule is an empty directory that lists successfully rather than
-        // erroring, which is what DESIGN.md section 8.2 specifies.
-        EntryKind::Gitlink => state.complete = true,
-        EntryKind::Directory => {
-          // The root carries `.git` as its first child, so the offset of
-          // every other entry stays the same no matter how the listing pages.
-          // Appending it last would require exhausting the listing before the
-          // first entry could be emitted. The meta is a placeholder a
-          // directory always satisfies; lookup and getattr re-stat.
-          if ino.0 == ROOT_INO {
-            state.children.push(Child::Git {
-              name: GIT_DIR_NAME.as_bytes().to_vec(),
-              meta: GitMeta {
-                kind: fuser::FileType::Directory,
-                size: 0,
-                perm: 0o755,
-                nlink: 2,
-                mtime: std::time::UNIX_EPOCH,
-                ctime: std::time::UNIX_EPOCH,
-              },
-            });
-          }
-        }
-        _ => return reply.error(Errno::ENOTDIR),
-      },
-    }
 
     // The kernel may keep the listing of a merged-view directory in its page
     // cache across `opendir` calls: the base never changes under one pin, every
@@ -3323,67 +4081,16 @@ impl Filesystem for GfsFilesystem {
   ) {
     let span = self.span(Op::Readdir, req, ino);
     let fs = Arc::clone(&self.fs);
-    let state = if fs.config.zero_message_open && fh.0 == 0 {
-      // Under zero-message opendir, the kernel never sent opendir, so build
-      // the directory state from the inode now.
+    let state = if fs.zero_message_dirs() && fh.0 == 0 {
+      // Under zero-message opendir the kernel never sent `opendir`, so the
+      // directory state is built from the inode now.
       let Some(record) = fs.record(ino.0) else {
         return reply.error(Errno::ESTALE);
       };
-      let mut state = DirState {
-        path: record.path.clone(),
-        children: Vec::new(),
-        complete: false,
-        git_pending: None,
-      };
-      match &record.node {
-        Node::Git(meta) => {
-          if !meta.is_dir() {
-            return reply.error(Errno::ENOTDIR);
-          }
-          let Some(rel) = git_rel(&record.path).map(<[u8]>::to_vec) else {
-            return reply.error(Errno::ESTALE);
-          };
-          state.git_pending = Some(rel);
-        }
-        Node::Odb(node) => {
-          if !node.is_dir() {
-            return reply.error(Errno::ENOTDIR);
-          }
-          let rel = git_rel(&record.path)
-            .and_then(odb_rel)
-            .unwrap_or_default()
-            .to_vec();
-          state.children = fs
-            .git
-            .odb_children(&rel)
-            .into_iter()
-            .map(|(name, node)| Child::Odb { name, node })
-            .collect();
-          state.complete = true;
-        }
-        Node::Overlay(entry) if entry.kind.is_dir() => {}
-        Node::Overlay(_) => return reply.error(Errno::ENOTDIR),
-        Node::Base(entry) => match entry.kind {
-          EntryKind::Gitlink => state.complete = true,
-          EntryKind::Directory => {
-            if ino.0 == ROOT_INO {
-              state.children.push(Child::Git {
-                name: GIT_DIR_NAME.as_bytes().to_vec(),
-                meta: GitMeta {
-                  kind: fuser::FileType::Directory,
-                  size: 0,
-                  perm: 0o755,
-                  nlink: 2,
-                  mtime: std::time::UNIX_EPOCH,
-                  ctime: std::time::UNIX_EPOCH,
-                },
-              });
-            }
-          }
-          _ => return reply.error(Errno::ENOTDIR),
-        },
+      match fs.dir_state(&record) {
+        Ok(state) => Arc::new(tokio::sync::Mutex::new(state)),
+        Err(errno) => return reply.error(errno),
       }
-      Arc::new(tokio::sync::Mutex::new(state))
     } else {
       let state = fs.dirs.lock().expect("dir handles").get(&fh.0).cloned();
       let Some(state) = state else {
@@ -3457,12 +4164,20 @@ impl Filesystem for GfsFilesystem {
   ) {
     let span = self.span(Op::Readdirplus, req, ino);
     let fs = Arc::clone(&self.fs);
-    let state = fs.dirs.lock().expect("dir handles").get(&fh.0).cloned();
-    let Some(state) = state else {
-      return reply.error(Errno::EBADF);
-    };
     let Some(self_record) = fs.record(ino.0) else {
       return reply.error(Errno::ESTALE);
+    };
+    let state = if fs.zero_message_dirs() && fh.0 == 0 {
+      match fs.dir_state(&self_record) {
+        Ok(state) => Arc::new(tokio::sync::Mutex::new(state)),
+        Err(errno) => return reply.error(errno),
+      }
+    } else {
+      let state = fs.dirs.lock().expect("dir handles").get(&fh.0).cloned();
+      let Some(state) = state else {
+        return reply.error(Errno::EBADF);
+      };
+      state
     };
     self.spawn(async move {
       let _span = span;
@@ -3552,7 +4267,7 @@ impl Filesystem for GfsFilesystem {
     reply: fuser::ReplyEmpty,
   ) {
     let _span = self.span(Op::Releasedir, req, ino);
-    if self.fs.config.zero_message_open && fh.0 == 0 {
+    if self.fs.zero_message_dirs() && fh.0 == 0 {
       // Under zero-message opendir, the kernel never sent opendir and will
       // not send releasedir, so this is unreachable. Returning ok() anyway
       // for robustness.
@@ -4217,15 +4932,35 @@ impl Gfs {
     }
     let path = parent.path.join(name);
     if parent.node.is_git() {
-      return self
+      // The kernel may still read the file through an inode it holds: keep a
+      // descriptor on it before its last name goes (zero-message open).
+      let victim = if expect_dir { None } else { self.git_victim(&path) };
+      let (victim_ino, cached) = match victim {
+        Some((ino, cached)) => (Some(ino), cached),
+        None => (None, None),
+      };
+      let opened = std::sync::Arc::new(std::sync::Mutex::new(None));
+      let slot = Arc::clone(&opened);
+      let open_first = victim_ino.is_some() && cached.is_none();
+      self
         .git_mutate(&path, move |real| {
           if expect_dir {
             std::fs::remove_dir(real)
           } else {
+            if open_first {
+              *slot.lock().expect("victim") = open_victim(real);
+            }
             std::fs::remove_file(real)
           }
         })
-        .await;
+        .await?;
+      if let Some(ino) = victim_ino {
+        let file = cached.or_else(|| opened.lock().expect("victim").take());
+        if let Some(file) = file {
+          self.park_git(ino, file);
+        }
+      }
+      return Ok(());
     }
     let resolved = self.resolve_path(&path).await.map_err(|e| errno_of(&e))?;
     if resolved.node.is_none() {
@@ -4246,6 +4981,7 @@ impl Gfs {
       .mutation(move || overlay.remove(&target, resolved.base, dir, expect_dir, empty))
       .await
       .map_err(|e| errno_of_overlay(&e))?;
+    self.reap_released();
     self.republish_parent(&parent);
     Ok(())
   }
@@ -4313,7 +5049,16 @@ impl Gfs {
       }
       let (from_rel, to_rel) = (from_rel.to_vec(), to_rel.to_vec());
       let git = Arc::clone(&self.git);
-      tokio::task::spawn_blocking(move || {
+      // Git's lockfile protocol renames `index.lock` over `index` while
+      // gitstatusd may have the old index mapped: under zero-message open
+      // the kernel reads that inode through the daemon, so a descriptor on
+      // the file being replaced is taken first and parked on its inode.
+      let (victim_ino, cached) = match self.git_victim(&to) {
+        Some((ino, cached)) => (Some(ino), cached),
+        None => (None, None),
+      };
+      let open_first = victim_ino.is_some() && cached.is_none();
+      let victim = tokio::task::spawn_blocking(move || {
         let target = git.real(&to_rel);
         // Emulated rather than `renameat2`: Git's own atomicity protocol is
         // `O_EXCL` create plus plain rename, so the small window here is not
@@ -4321,11 +5066,18 @@ impl Gfs {
         if no_replace && std::fs::symlink_metadata(&target).is_ok() {
           return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
         }
-        std::fs::rename(git.real(&from_rel), target)
+        let victim = if open_first { open_victim(&target) } else { None };
+        std::fs::rename(git.real(&from_rel), target)?;
+        Ok(victim)
       })
       .await
       .map_err(|_| Errno::EIO)?
       .map_err(|e| errno_io(&e))?;
+      if let Some(ino) = victim_ino {
+        if let Some(file) = cached.or(victim) {
+          self.park_git(ino, file);
+        }
+      }
       // The kernel relinks the dentry it has; the table must follow, exactly
       // as in the overlay case below. Git records carry no per-path state
       // beyond the meta snapshot, so no refresh pass is needed.
@@ -4398,6 +5150,7 @@ impl Gfs {
       })
       .await
       .map_err(|e| errno_of_overlay(&e))?;
+    self.reap_released();
 
     // The kernel relinks the dentry it already has rather than looking the
     // destination up again, so every inode number under `from` is now the

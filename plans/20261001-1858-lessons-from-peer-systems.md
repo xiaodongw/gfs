@@ -124,6 +124,66 @@ are all "state tied to `open`/`release`"; EdenFS ties it to the kernel's
 - Follow-up: zero-message `opendir` for `find` (0.62 s, still two round trips
   per directory).
 
+**Status 2026-10-01: landed; zero-message open is the default for local
+mode without passthrough.** `FsConfig::zero_message_open` is
+`auto|on|off` (`gfs-fuse --zero-message-open`), resolved at `init`:
+passthrough when the kernel offers it to a `CAP_SYS_ADMIN` daemon,
+zero-message open for any other local-mode mount, `open`/`release` for
+server mode (see Decisions). Per blocker, in `crates/gfs-mount/src/fs.rs`:
+- (a) A handle-less `read`/`write` gets its overlay or `.git` descriptor
+  from a 256-entry cache keyed by inode (`UNOPENED_DESCRIPTORS`), checked
+  against the record's content id and reopened by path on a miss; `create`
+  returns no handle and puts its descriptor there. `forget` drops the entry.
+- (b) Rows are settled lazily with no fsmonitor stamp
+  (`Overlay::settle`/`settle_one`): by `gfs status`, the commit plan, the
+  switch's carry plan and the fsmonitor answer, at `fsync`, at `forget`, and
+  by a 5 s sweep. Settled rows are offered to `reference_base` as `release`
+  offered them (awaited by status and the plans, in the background
+  otherwise). The recovery test failed on coarse file timestamps (a write
+  within one jiffy of the create left the file's mtime behind the row's);
+  recovery now advances the mtime to the clock.
+- (c) The overlay hands released content ids to the caller
+  (`Overlay::defer_releases`); the inode table counts live records per
+  content id, and a file a live inode reads is kept (up to 4 096) and
+  removed when the last such inode is forgotten. A write through such an
+  inode goes into its own content, not the file that took its name.
+- (d) Before a rename or unlink in `.git` takes the name of a regular file
+  the kernel holds, a descriptor is opened on it (or moved from the cache)
+  and parked on its inode until `forget` (cap 64 files / 512 MiB); reads,
+  writes, `getattr` and `fsync` of that inode use it, and an inode with no
+  parked descriptor whose path now names another inode answers `ESTALE`
+  rather than the other file's bytes. Measured on 5.4: the parked count goes
+  back to zero when the reader closes.
+- Also: `switch_local`'s HEAD-only path invalidates `HEAD`, the branch ref
+  and `config`, which it rewrites behind a kernel that now keeps every
+  file's pages; `gfs inspect` reports the mode and the three counts.
+
+Universe (1.32M files), master, private local mount, release builds, same
+clone minutes apart: before = `b1e3309` built in a worktree, after = this
+change; default config both. Request counts are `gfs inspect --trace`
+deltas around each command.
+
+| | before (`open`/`release`) | after (zero-message) |
+|---|---:|---:|
+| read `webapp/web` 52 250 files, cold | 7.78 s | 7.38 s |
+| same, warm 1st / 2nd | 6.44 / 5.93 s | **1.09 / 0.62 s** |
+| `rg -F TODO webapp/web` 1st / 2nd | 0.66 / 0.73 s | **0.15 / 0.12 s** |
+| first `git status` | 4.93 s | 3.71 s |
+| warm `git status` (3 runs, median) | 2.01 s (2.00–2.03) | 2.05 s (2.00–2.06) |
+| `cp -r` 10 173 files into the workspace | 4.00 s | 3.63 s |
+| daemon fds before / after the `cp -r` | 25 / 25 | 34 / 281 |
+| requests, warm read (2nd) | 118 012 | 13 505 |
+| requests, `rg` (2nd) | 117 534 | 12 887 |
+| requests, warm `git status` | 10 712 | 4 278 |
+| requests, `cp -r` | 105 862 | 74 946 |
+
+The remaining read requests are `opendir`/`releasedir` (6 752 per pass,
+kept by decision); for status, the 4 269 negative lookups Phase 3 targets.
+The 2 600 `.gitignore` `open`/`release` pairs and 1 212 `read`s per status
+are gone. Warm status stays at 2.0 s because 1.5 s of it is Git's own
+untracked-cache walk (Phase 0). 281 fds after the copy is the 256-entry
+cache plus what the daemon had; it does not grow with the file count.
+
 **Phase 3 — EdenFS's caching rule: long TTLs, explicit invalidation**
 (`eden/fs/docs/Caching.md`: "infinite expiry … it can explicitly invalidate").
 - `negative_ttl` and `git_ttl` are 1 s (`crates/gfs-mount/src/fs.rs:221`),
@@ -196,6 +256,35 @@ Suggested order: 0 → 1 → 2 → 3 → 6a → 4 → 5 → 7; 6b when Bazel is 
 - **CitC's server-held workspaces are out of scope.** Moving edits to the
   server would let a job resume on another host, but changes the lease and
   trust model; gfs already took CitC's main lesson (server-side search).
+- **Phase 2: zero-message open is the local-mode default, not the server
+  default.** The brief said "whenever passthrough is not in use". Server
+  mode keeps `open`/`release`: ADR 0009 puts the hydration budget's refusal
+  at `open` (with no `open` it lands at the first `read`), a copy-up that
+  loses the server fails at the `open` that needed it, and a remote read
+  costs a fetch, which dwarfs the two round trips. The three server-mode
+  tests that pin those semantics fail with it forced on (universe-gap plan,
+  Phase C probe); `--zero-message-open on` remains for experiments.
+- **Phase 2: `opendir` keeps its messages.** Zero-message `opendir` was
+  already built behind the same flag; it is now its own flag, off. Without a
+  handle every `readdir` rebuilds the listing (quadratic in a large
+  directory's pages) and nothing pins its offsets while it is paged; it buys
+  `find` 0.19 → 0.11 s. Follow-up, as planned.
+- **Phase 2: descriptors from a bounded cache, not one per inode until
+  `forget`** (as briefed): the kernel keeps inodes as long as it likes. 256
+  because a miss is one `openat` and the box's default soft limit may be
+  1 024; base blobs never use it (local mode serves them from memory).
+- **Phase 2: settle without stamping fsmonitor.** The write already stamped
+  its path; committing what memory holds changes nothing Git can observe,
+  and a stamp per sweep would cost Git an `lstat` and an index write each.
+- **Phase 2: deferred deletion lives in the filesystem, decided by the
+  inode table**, because only it knows which inodes the kernel holds; the
+  overlay only stops deleting (`defer_releases`) and keeps its "row first,
+  file after" order. Lock order is deferred set, then inode table, so a
+  forget racing a release can neither leak nor delete early.
+- **Phase 2: an orphaned `.git` inode with no parked descriptor answers
+  `ESTALE`.** When the cap evicts a parked descriptor, or the victim was not
+  held when renamed, the only other answer is the file now at the path,
+  which is exactly the bug (d) is about.
 - **Instrumentation before tuning.** Phases 3 and 6a are gated on numbers
   Phase 0 produces; EdenFS's own tuning came from per-fetch context and trace
   rings, and gfs's last three plans each found the real cost only after
@@ -214,6 +303,19 @@ Suggested order: 0 → 1 → 2 → 3 → 6a → 4 → 5 → 7; 6b when Bazel is 
 - Claims from the research that were not verified against source and should
   not be relied on: EdenFS's default FUSE thread count, io_uring gain
   percentages, container lazy-load timings.
+- **Phase 2 limits that remain.** A path keeps its inode number across
+  delete and re-create, so the kernel shares one inode between a descriptor
+  on an unlinked file and a file re-created at the same path; under
+  zero-message open the old descriptor then reads the new file (with
+  `open`/`release` the two share the page cache, which was already wrong).
+  A `gfs switch` re-seeds `.git/index` and friends behind the kernel; a
+  reader holding the old index across the switch reads the new one (with a
+  handle it kept the old). `ftruncate`/`fallocate` on an unlinked or
+  renamed-over descriptor act on the path, on both paths, as before.
+- **Phase 2 tests.** `crates/gfs-mount/tests/zero_message.rs`, one per
+  blocker, pass in both modes. Found by them on the old path and fixed: a
+  write through a descriptor whose file was renamed over republished the
+  new file's row, so the old inode's size went stale.
 - The VFS for Git and Scalar repos are both active: VFS for Git with
   maintenance commits (CI retries, a `reset --mixed` fix), Scalar's
   standalone repo with housekeeping, the code itself in `git/git`.

@@ -206,11 +206,7 @@ impl Mount {
     overlay_config: OverlayConfig,
   ) -> Mount {
     Mount::require_fuse();
-    // Test mode: force zero-message open on if env var is set. This exercises
-    // the zero-message code path in the test suite.
-    if std::env::var("GFS_TEST_ZERO_MESSAGE_OPEN").ok().map(|v| v == "true") == Some(true) {
-      config.zero_message_open = true;
-    }
+    apply_test_overrides(&mut config);
     let mut grpc = backend.grpc_client().await;
     let mut request = tonic::Request::new(v1::CreateMountRequest {
       repository_id: backend.repo_id.as_str().to_owned(),
@@ -370,6 +366,30 @@ impl Drop for Mount {
   }
 }
 
+/// `GFS_TEST_ZERO_MESSAGE_OPEN=on|off|auto` forces the file open mode of every
+/// mount the harness creates, so the whole suite can be run once with the
+/// default and once on the old `open`/`release` path (or with zero-message
+/// open forced on in server mode too).
+pub fn apply_test_overrides(config: &mut FsConfig) {
+  if let Ok(mode) = std::env::var("GFS_TEST_ZERO_MESSAGE_OPEN") {
+    config.zero_message_open = mode
+      .parse()
+      .expect("GFS_TEST_ZERO_MESSAGE_OPEN is on, off, or auto");
+  }
+}
+
+/// [`FsConfig::default`] with the harness's overrides applied.
+pub fn fs_config() -> FsConfig {
+  let mut config = FsConfig::default();
+  apply_test_overrides(&mut config);
+  config
+}
+
+/// Whether the harness forces the old `open`/`release` path.
+pub fn zero_message_forced_off() -> bool {
+  std::env::var("GFS_TEST_ZERO_MESSAGE_OPEN").is_ok_and(|mode| mode == "off" || mode == "false")
+}
+
 fn mount_dir_placeholder() -> PathBuf {
   PathBuf::from("/nonexistent/gfs-harness/control.sock")
 }
@@ -385,7 +405,7 @@ pub fn host_config(backend: &Backend, socket_dir: &Path) -> gfs_mount::HostConfi
     http_endpoint: backend.http.clone(),
     token: TOKEN.to_owned(),
     lease_policy: gfs_types::LeasePolicy::adr_0006(),
-    fs: FsConfig::default(),
+    fs: fs_config(),
     odb_residency_bytes: 0,
   }
 }
@@ -408,7 +428,7 @@ pub fn mount_spec(
     repository_id: backend.repo_id.clone(),
     revision_selector: revision.to_owned(),
     cache_quota_bytes: 1 << 30,
-    fs: FsConfig::default(),
+    fs: fs_config(),
     overlay,
     mount: MountConfig::default(),
     lease_policy: gfs_types::LeasePolicy::adr_0006(),
@@ -561,7 +581,7 @@ impl Job {
       http_endpoint: "http://127.0.0.1:1".to_owned(),
       token: String::new(),
       lease_policy: gfs_types::LeasePolicy::adr_0006(),
-      fs: FsConfig::default(),
+      fs: fs_config(),
       odb_residency_bytes: 0,
     };
     let (host, listener) = gfs_mount::MountHost::bind(config).unwrap();
@@ -577,7 +597,7 @@ impl Job {
         repository_id: gfs_types::RepositoryId::parse("local-pending").unwrap(),
         revision_selector: revision.to_owned(),
         cache_quota_bytes: 1 << 30,
-        fs: FsConfig::default(),
+        fs: fs_config(),
         overlay: gfs_overlay::OverlayConfig::default(),
         mount: MountConfig::default(),
         lease_policy: gfs_types::LeasePolicy::adr_0006(),

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use gfs_mount::host::{HostConfig, MountHost};
-use gfs_mount::FsConfig;
+use gfs_mount::{FsConfig, ZeroMessageOpen};
 use gfs_types::LeasePolicy;
 
 #[derive(Parser, Debug)]
@@ -67,11 +67,23 @@ struct Args {
   #[arg(long, env = "GFS_READ_PREFETCH_THRESHOLD", default_value_t = FsConfig::default().read_prefetch_threshold)]
   read_prefetch_threshold: usize,
 
-  /// SPIKE: answer `open` with `ENOSYS` so the kernel stops sending `open`
-  /// and `release`. Measures what per-open round trips cost; writes through
-  /// existing files are refused while it is on. See `FsConfig::zero_message_open`.
-  #[arg(long, env = "GFS_ZERO_MESSAGE_OPEN")]
-  zero_message_open: bool,
+  /// Answer `open` with `ENOSYS` so the kernel stops sending `open` and
+  /// `release` for every file (kernel 5.1+): `auto` (the default) does for a
+  /// local-mode mount the kernel offers no passthrough to, `on` always, `off`
+  /// never. See `FsConfig::zero_message_open`.
+  #[arg(
+    long,
+    env = "GFS_ZERO_MESSAGE_OPEN",
+    default_value = "auto",
+    num_args = 0..=1,
+    default_missing_value = "on"
+  )]
+  zero_message_open: ZeroMessageOpen,
+
+  /// With zero-message open, answer `opendir` with `ENOSYS` too: no
+  /// `opendir`/`releasedir` per directory. Off by default.
+  #[arg(long, env = "GFS_ZERO_MESSAGE_OPENDIR")]
+  zero_message_opendir: bool,
 }
 
 #[tokio::main]
@@ -98,6 +110,7 @@ async fn main() -> Result<()> {
       walk_prefetch_threshold: args.walk_prefetch_threshold,
       read_prefetch_threshold: args.read_prefetch_threshold,
       zero_message_open: args.zero_message_open,
+      zero_message_opendir: args.zero_message_opendir,
       ..FsConfig::default()
     },
     odb_residency_bytes: args.odb_residency_budget,

@@ -201,6 +201,9 @@ phase 0 was measured and not kept: a larger listing cache (see Decisions).
   What the default needs: settle on write or on the journal's consumers,
   drop created handles on `forget`, and park a descriptor for an unlinked or
   replaced file until the kernel forgets its inode.
+  *Amended 2026-10-01:* all four are fixed and zero-message open is now the
+  default for a local-mode mount without passthrough (server mode keeps
+  `open`); see Phase 2 of `plans/20261001-1858-lessons-from-peer-systems.md`.
 
 ## Details
 

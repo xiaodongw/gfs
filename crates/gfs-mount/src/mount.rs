@@ -578,6 +578,9 @@ impl Mount {
       config.fs.clone(),
     );
 
+    // A mount whose kernel sends no `release` settles written rows on a
+    // timer instead; the sweep ends with the filesystem.
+    tokio::spawn(Gfs::run_settle_sweep(Arc::downgrade(&fs)));
     let prewarm_client = Arc::clone(&resolved.pin.client);
     let mountpoint = publisher.mountpoint().to_path_buf();
     let session = crate::session::spawn_mount(
@@ -683,10 +686,21 @@ impl Mount {
     // `mount.json` is a regular file inside the passthrough `.git` tree, and
     // this rewrote it behind the kernel; a kernel that has it cached must see
     // a new inode, not the old size (writeback cache).
-    let path = gfs_types::BytePath::new(format!(
-      "{}/{}/mount.json",
-      crate::passthrough::GIT_DIR_NAME,
+    self.rewrote_git_file(&format!(
+      "{}/mount.json",
       crate::passthrough::STATE_SUBDIR
+    ));
+    Ok(())
+  }
+
+  /// A `.git` file the daemon rewrote behind the kernel: the kernel must
+  /// drop the name and the pages it holds for it. Under zero-message open
+  /// every file is opened with `KEEP_CACHE`, so without this a same-sized
+  /// rewrite (`HEAD` naming a branch of the same length) would be read stale.
+  fn rewrote_git_file(&self, git_relative: &str) {
+    let path = gfs_types::BytePath::new(format!(
+      "{}/{git_relative}",
+      crate::passthrough::GIT_DIR_NAME,
     ));
     if let Some(stale) = self.fs.rewrote_behind_kernel(&path) {
       let notifier = {
@@ -706,7 +720,6 @@ impl Mount {
         }
       }
     }
-    Ok(())
   }
 
   pub fn health(&self) -> LeaseHealth {
@@ -754,6 +767,10 @@ impl Mount {
       odb_job: self.fs.git().view_stats(),
       live_inodes: self.fs.inode_counts().0,
       assigned_inodes: self.fs.inode_counts().1,
+      zero_message_open: self.fs.zero_message_open(),
+      unopened_descriptors: self.fs.unopened_state().0,
+      parked_git_files: self.fs.unopened_state().1,
+      deferred_content: self.fs.unopened_state().2,
       prewarm: self.prewarm.as_ref().map(|p| p.report()),
     }
   }
@@ -1224,6 +1241,13 @@ impl Mount {
       };
       std::fs::write(git_dir.join("HEAD"), head_line)
         .map_err(|e| GfsError::internal(format!("writing HEAD: {e}")))?;
+      self.rewrote_git_file("HEAD");
+      if create_ref {
+        self.rewrote_git_file(&format!("refs/heads/{target}"));
+      }
+      if upstream.is_some() {
+        self.rewrote_git_file("config");
+      }
       *self.work_branch.lock().expect("work branch") = branch.clone();
       self.current.lock().expect("current pin").ref_name =
         branch.as_ref().map(|b| format!("refs/heads/{b}"));
@@ -1366,6 +1390,10 @@ impl Mount {
     use gfs_overlay::{BaseFacts, Carried, Content, OverlayKind, Resolution};
     use gfs_types::{BytePath, EntryKind, TreeEntryInfo};
 
+    // The rows as `release` would have left them: settled, and a file
+    // written back to its base's bytes a reference again (zero-message open
+    // has no `release` to do either at close).
+    self.fs.settle_and_reference().await;
     // The sequence before the rows: a mutation in between moves it, and the
     // rebind then refuses the plan.
     let started = std::time::Instant::now();
@@ -1753,6 +1781,7 @@ impl Mount {
   /// workspace does not have -- so they travel separately and the server, which
   /// does have it, expands them.
   pub async fn changes_for_commit(&self) -> Result<PendingCommit, GfsError> {
+    self.fs.settle_and_reference().await;
     let overlay = Arc::clone(&self.overlay);
     let commit = {
       let current = self.current.lock().expect("current pin");
@@ -1915,6 +1944,7 @@ impl Mount {
     &self,
     caller_token: &str,
   ) -> Result<crate::control::FsMonitorAnswer, GfsError> {
+    self.fs.settle_journal().await;
     let overlay = Arc::clone(&self.overlay);
     let (commit, generation) = {
       let current = self.current.lock().expect("current pin");
@@ -1978,6 +2008,9 @@ impl Mount {
   }
 
   pub async fn status(&self) -> Result<crate::control::StatusReport, GfsError> {
+    // Every row is already right in memory; the journal's consumers are one
+    // of the points a mount with no `release` makes it durable at.
+    self.fs.settle_and_reference().await;
     let overlay = Arc::clone(&self.overlay);
     let (commit, ref_name) = {
       let current = self.current.lock().expect("current pin");

@@ -221,6 +221,18 @@ pub struct MountReport {
   pub odb_job: crate::odb::OdbViewStats,
   pub live_inodes: usize,
   pub assigned_inodes: usize,
+  /// Whether the kernel was told this mount has no `open` (zero-message
+  /// open), and what the daemon holds in its place: cached descriptors,
+  /// descriptors parked on replaced `.git` files, content files kept for
+  /// inodes the kernel still holds.
+  #[serde(default)]
+  pub zero_message_open: bool,
+  #[serde(default)]
+  pub unopened_descriptors: usize,
+  #[serde(default)]
+  pub parked_git_files: usize,
+  #[serde(default)]
+  pub deferred_content: usize,
   /// The background prewarm (`gfs mount --local --prewarm`), when one ran.
   #[serde(default)]
   pub prewarm: Option<PrewarmReport>,

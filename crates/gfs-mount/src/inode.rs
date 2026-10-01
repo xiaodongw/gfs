@@ -130,6 +130,19 @@ pub struct InodeTable {
   by_path: HashMap<Vec<u8>, u64>,
   records: HashMap<u64, Record>,
   next: u64,
+  /// Live records per overlay content id they read from. A content file a
+  /// live record names must not be removed while the kernel can still read
+  /// it by inode (zero-message open: no descriptor of the daemon's own keeps
+  /// it alive), so the filesystem asks here before removing one.
+  content_holders: HashMap<u64, u32>,
+}
+
+/// The overlay content file a node reads from, if it has one.
+fn content_of(node: &Node) -> Option<u64> {
+  match node {
+    Node::Overlay(entry) => entry.content.local_id(),
+    _ => None,
+  }
 }
 
 /// A kernel-cached name a re-pin has moved out from under: the dentry to drop
@@ -149,6 +162,7 @@ impl InodeTable {
       by_path: HashMap::new(),
       records: HashMap::new(),
       next: ROOT_INO + 1,
+      content_holders: HashMap::new(),
     };
     table.by_path.insert(Vec::new(), ROOT_INO);
     table.records.insert(
@@ -169,6 +183,61 @@ impl InodeTable {
 
   pub fn get(&self, ino: u64) -> Option<&Record> {
     self.records.get(&ino)
+  }
+
+  /// The number a path currently has, if it was ever numbered. After a
+  /// rename over it or a re-pin, a record's path may name a different
+  /// number: the record is then an inode the kernel holds with no name.
+  pub fn ino_of_path(&self, path: &BytePath) -> Option<u64> {
+    self.by_path.get(path.as_bytes()).copied()
+  }
+
+  /// Whether the kernel holds `ino` through a lookup it has not forgotten.
+  pub fn is_held(&self, ino: u64) -> bool {
+    self.records.get(&ino).is_some_and(|r| r.lookups > 0)
+  }
+
+  /// Whether any live record reads from overlay content `id`.
+  pub fn holds_content(&self, id: u64) -> bool {
+    self.content_holders.contains_key(&id)
+  }
+
+  fn hold(&mut self, node: &Node) {
+    if let Some(id) = content_of(node) {
+      *self.content_holders.entry(id).or_default() += 1;
+    }
+  }
+
+  fn unhold(&mut self, node: &Node) {
+    if let Some(id) = content_of(node) {
+      if let Some(count) = self.content_holders.get_mut(&id) {
+        *count -= 1;
+        if *count == 0 {
+          self.content_holders.remove(&id);
+        }
+      }
+    }
+  }
+
+  /// Point a live record at a new node, keeping the content index straight.
+  fn set_node(&mut self, ino: u64, node: Node) {
+    let Some(record) = self.records.get_mut(&ino) else {
+      return;
+    };
+    let old = std::mem::replace(&mut record.node, node);
+    let new = content_of(&record.node);
+    if content_of(&old) != new {
+      self.unhold(&old);
+      if let Some(id) = new {
+        *self.content_holders.entry(id).or_default() += 1;
+      }
+    }
+  }
+
+  fn remove_record(&mut self, ino: u64) -> Option<Record> {
+    let record = self.records.remove(&ino)?;
+    self.unhold(&record.node);
+    Some(record)
   }
 
   pub fn path(&self, ino: u64) -> Option<BytePath> {
@@ -272,9 +341,7 @@ impl InodeTable {
 
   /// Replace what a live inode is backed by, keeping its number and its counts.
   pub fn refresh(&mut self, ino: u64, node: Node) {
-    if let Some(record) = self.records.get_mut(&ino) {
-      record.node = node;
-    }
+    self.set_node(ino, node);
   }
 
   /// Restore the numbers a previous process handed out.
@@ -294,17 +361,24 @@ impl InodeTable {
       self.bind_if_absent(&path, ino);
     }
     let ino = self.number_for(&path);
-    let record = self.records.entry(ino).or_insert_with(|| Record {
-      ino,
-      path,
-      node: node.clone(),
-      generation: 0,
-      lookups: 0,
-      opens: 0,
-    });
-    record.node = node;
-    record.lookups += 1;
-    record.clone()
+    if let Some(record) = self.records.get_mut(&ino) {
+      record.lookups += 1;
+      self.set_node(ino, node);
+    } else {
+      self.hold(&node);
+      self.records.insert(
+        ino,
+        Record {
+          ino,
+          path,
+          node,
+          generation: 0,
+          lookups: 1,
+          opens: 0,
+        },
+      );
+    }
+    self.records[&ino].clone()
   }
 
   /// Record an entry returned by `readdirplus`, which counts as a lookup.
@@ -318,10 +392,11 @@ impl InodeTable {
     self.insert_lookup(path, node)
   }
 
-  /// Drop `nlookup` of the kernel's references.
-  pub fn forget(&mut self, ino: u64, nlookup: u64) {
+  /// Drop `nlookup` of the kernel's references. Returns the record when this
+  /// dropped it, so the caller can let go of what it kept for the inode.
+  pub fn forget(&mut self, ino: u64, nlookup: u64) -> Option<Record> {
     if ino == ROOT_INO {
-      return;
+      return None;
     }
     let drop_it = match self.records.get_mut(&ino) {
       Some(record) => {
@@ -333,8 +408,9 @@ impl InodeTable {
     if drop_it {
       // Only the metadata. The path keeps its number in `by_path`, which is what
       // makes the number stable across a forget/lookup cycle.
-      self.records.remove(&ino);
+      return self.remove_record(ino);
     }
+    None
   }
 
   pub fn open(&mut self, ino: u64) {
@@ -343,7 +419,7 @@ impl InodeTable {
     }
   }
 
-  pub fn close(&mut self, ino: u64) {
+  pub fn close(&mut self, ino: u64) -> Option<Record> {
     let drop_it = match self.records.get_mut(&ino) {
       Some(record) => {
         record.opens = record.opens.saturating_sub(1);
@@ -352,8 +428,9 @@ impl InodeTable {
       None => false,
     };
     if drop_it {
-      self.records.remove(&ino);
+      return self.remove_record(ino);
     }
+    None
   }
 
   /// Re-point the table at another commit's root, and report what the kernel
@@ -381,9 +458,7 @@ impl InodeTable {
   /// is what `FUSE_NOTIFY_INVAL_ENTRY` takes, and resolving a parent path to its
   /// number needs `by_path` — which lives here and nowhere else.
   pub fn repin(&mut self, root: TreeEntryInfo) -> Vec<StaleEntry> {
-    if let Some(record) = self.records.get_mut(&ROOT_INO) {
-      record.node = Node::Base(root);
-    }
+    self.set_node(ROOT_INO, Node::Base(root));
     let paths: Vec<(u64, BytePath)> = self
       .records
       .values()

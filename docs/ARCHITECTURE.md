@@ -182,6 +182,31 @@ every read, write and `mmap` on that descriptor itself. No `read` or `write`
 request reaches the daemon for such a file; what remains per file is `open`
 and `release`. Without the capability nothing changes.
 
+Without passthrough, a local-mode mount removes those two as well:
+**zero-message open**. `open` answers `ENOSYS`, so the kernel (5.1+) sends
+no `open` and no `release` for any file on the connection and keeps every
+file's pages across opens; a warm re-read costs no request at all. What
+`open` and `release` used to bound is tied to the kernel's `forget`
+instead, EdenFS's inode lifetime:
+
+| state | with `open`/`release` | zero-message |
+| --- | --- | --- |
+| descriptor on an overlay or `.git` file | one per handle, closed at `release` | a 256-entry cache keyed by inode, reopened by path on a miss |
+| a written row's size and mtime | committed at `release` | committed by the journal's consumers, `fsync`, `forget`, or a 5 s sweep (§8) |
+| content of a file unlinked or renamed over while held | kept alive by the handle's descriptor | kept on disk while a live inode reads it, removed at `forget` |
+| a `.git` file renamed over or unlinked while held | the handle's descriptor | a descriptor taken before the operation, parked on the inode until `forget` |
+
+Which mode a mount gets is decided at `init`:
+
+| daemon and kernel | mode |
+| --- | --- |
+| `CAP_SYS_ADMIN` and `FUSE_PASSTHROUGH` | passthrough (`open` registers the backing file) |
+| local mode otherwise | zero-message open |
+| server mode | `open`/`release`: the hydration budget refuses at `open` |
+
+`gfs-fuse --zero-message-open on|off` overrides it. Directories keep
+`opendir` either way (`--zero-message-opendir` is the experiment).
+
 Writes can take the other kernel-side lever (ADR 0016, `--writeback-cache`, off by default because a refused write is then reported at `close`): the writeback cache
 gathers `write(2)` calls into pages and sends them in large requests at
 `close`, `fsync` or memory pressure. The kernel then owns the size and
@@ -429,9 +454,11 @@ what one job edits, not by the size of the repository.
 
 A name change is one transaction, and it carries the parent directory's
 timestamp bump with it (ADR 0017). A `write` is none: the row's size and
-mtime move in memory and are committed once when the descriptor is released,
-and recovery reads them back off the content file for a row that never
-caught up. Nothing is fsynced per file; `fsync(2)` on the mount forces the
+mtime move in memory and are committed once when the descriptor is released
+-- or, on a mount whose kernel sends no `release` (§4), by the first of the
+journal's consumers (status, commit, export, fsmonitor, a switch), `fsync`,
+the kernel forgetting the inode, or a sweep every 5 s -- and recovery reads
+them back off the content file for a row that never caught up. Nothing is fsynced per file; `fsync(2)` on the mount forces the
 content files published since the last sync and then the journal, in that
 order. The journal has always promised survival of the daemon dying, not of
 the host dying, and the content store now makes the same promise the same
