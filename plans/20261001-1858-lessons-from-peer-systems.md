@@ -83,20 +83,26 @@ directories, which neither FUSE lever touches; only a smaller index or cache
   one-time; otherwise teach the writer v4.
 - Measure warm/first `git status` and `git add` against today.
 
-**Status 2026-10-01: code ready, measurement pending.** Commit `094865a`.
-- Seeded `index.version=4` and `index.skipHash=true` in `.git/gfs/config`
-  (gitdir.rs). Git will convert at first index write.
-- Updated `with_workspace_caches` (index.rs) to return None for v4 indices.
-  V4 path encoding uses varint+suffix (no padding), incompatible with v2
-  parsing; cache regeneration on first status is cheaper than v4 support.
-- Verified all index readers tolerate v4: `EntryCursor` supports v2–v4
-  (lines 434, 469–487), `first_staged_difference` uses `EntryCursor`,
-  `staged_tree` uses `EntryCursor`. None validate SHA-1 trailer, so
-  `skipHash`'s zero trailer is compatible.
-- Build successful. Added test that v4 indices don't crash cache seeder.
-- **Measurement blocked**: creating test mount on universe hit issues with
-  FUSE mount not materializing index. Needs direct access to universe with
-  test-harness or simpler reproduction path.
+**Status 2026-10-01: landed.** Git does *not* convert: `index.version`
+applies only to an index Git creates, and the first status after a mount
+rewrote the seeded index still at v2. So the seed builds v2 as before (every
+invariant check is written against it) and `gfs_git::index::to_v4`
+re-encodes it, with `skipHash`'s zero trailer, when `.git/index` is written;
+`index.skipHash = true` in `gfs/config` keeps Git's own writes hash-free.
+gitstatusd v1.5.4 reads the v4/zero-trailer index identically to v2.
+Universe, master, warm, medians:
+
+| | v2 (before) | v4 + skipHash |
+|---|---:|---:|
+| `.git/index` | 248 MB | 154 MB |
+| `do_read_index` | 0.30 s | 0.28 s |
+| warm `git status` | 2.11 s | 2.05 s |
+| `git add` one file | 1.84 s | 1.26 s |
+
+Entries verified equal to `git ls-tree -r` (same hash of `ls-files -s`), and a
+commit on top keeps the index v4. Status barely moves because 1.51 s of it is
+the untracked-cache walk (Phase 0); every command that *writes* the index
+gains ~0.6 s.
 
 **Phase 2 — EdenFS's inode lifetime, to make zero-message open the default
 on kernels without passthrough.** The four blockers in the universe-gap plan

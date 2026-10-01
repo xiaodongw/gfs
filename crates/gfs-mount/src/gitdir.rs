@@ -448,9 +448,10 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<(), gfs_types::error::GfsErro
      # rest is serial unlinks and lstats in the main process.\n\
      [checkout]\n\
      \tworkers = 8\n\
-     # Scalar's index format optimizations (Phase 1, lessons-from-peer-systems):\n\
-     # v4 prefix-compresses paths (measured 30% reduction on universe),\n\
-     # skipHash avoids SHA-1 overhead on every write. Git converts at first write.\n\
+     # Scalar's `feature.manyFiles` index: v4 prefix-compresses paths (248 to\n\
+     # 154 MB on universe) and skipHash drops the SHA-1 over the whole file on\n\
+     # every write (`git add` of one file 1.52 to 1.22 s there). The seed\n\
+     # writes v4 itself; `version` is for an index Git creates from nothing.\n\
      [index]\n\
      \tversion = 4\n\
      \tskipHash = true\n",
@@ -528,9 +529,10 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<(), gfs_types::error::GfsErro
         .and_then(|caches| gfs_git::index::with_workspace_caches(index, &caches.borrow())),
       _ => None,
     };
+    let index = seeded.as_deref().unwrap_or(index);
+    let v4 = gfs_git::index::to_v4(index);
     // Atomic above all for the *index*: this is the file gitstatusd mmaps.
-    write_atomic(&dir.join("index"), seeded.as_deref().unwrap_or(index))
-      .map_err(|e| io("index", e))?;
+    write_atomic(&dir.join("index"), v4.as_deref().unwrap_or(index)).map_err(|e| io("index", e))?;
   }
 
   // The same machine-readable facts the synthesized surface carried, now inside

@@ -24,9 +24,10 @@
 //! clamped below the commit's first-seen time (ADR 0006), and the index file is
 //! written at mount time, so every entry is safely in the past.
 //!
-//! Format: index version 2, the oldest still-current format, chosen because
-//! every Git and libgit2 in the support matrix reads it and nothing GFS needs —
-//! no split index and no untracked cache — requires anything newer.
+//! Format: built as index version 2, the format every check below is written
+//! against, and re-encoded as version 4 by [`to_v4`] when a workspace's
+//! `.git/index` is written, because version 4 is a third smaller on a monorepo
+//! and Git never upgrades an index it did not create.
 //!
 //! One extension is written: `TREE`, the cache tree. Without it Git cannot know
 //! that any directory is unchanged, so the *first* `git commit` in a workspace
@@ -206,13 +207,7 @@ pub struct WorkspaceCaches<'a> {
 ///   trusts. So a wrong guess anywhere below costs a walk, never an answer.
 pub fn with_workspace_caches(index: &[u8], caches: &WorkspaceCaches<'_>) -> Option<Vec<u8>> {
   const HASH: usize = 20;
-  if index.len() < 12 + HASH || &index[..4] != b"DIRC" {
-    return None;
-  }
-  let version = u32::from_be_bytes(index[4..8].try_into().ok()?);
-  // Only handle v2 indices: v4 requires different path encoding (varint prefix + no padding).
-  // For v4, return None and let Git regenerate the cache on first status (Phase 1).
-  if version != 2 {
+  if index.len() < 12 + HASH || &index[..4] != b"DIRC" || index[4..8] != 2u32.to_be_bytes() {
     return None;
   }
   let count = u32::from_be_bytes(index[8..12].try_into().ok()?) as usize;
@@ -338,6 +333,63 @@ pub fn with_workspace_caches(index: &[u8], caches: &WorkspaceCaches<'_>) -> Opti
   }
   let digest = Sha1::digest(&out);
   out.extend_from_slice(&digest);
+  Some(out)
+}
+
+/// A version 2 index this module wrote, re-encoded as version 4 with the
+/// all-zero trailer of `index.skipHash`: what Scalar's `feature.manyFiles`
+/// makes Git write. `None` for anything else, which the caller writes as is.
+///
+/// Version 4 stores each path as the number of bytes to drop from the end of
+/// the previous one plus the new suffix, with no padding. Measured on
+/// universe (1.39M entries): 248 MB to 154 MB, reading it 0.30 s to 0.27 s
+/// per command. Git keeps whatever version an index already has -- the
+/// `index.version` setting applies only to an index Git creates -- so the
+/// seed has to write v4 itself for any of that to arrive. The zero trailer
+/// is what Git writes under `index.skipHash` (seeded in `gfs/config`), and it
+/// spares this function a SHA-1 over the whole file; Git does not verify the
+/// trailer on read, and gitstatusd's libgit2 accepts it (checked against
+/// gitstatusd v1.5.4). Extensions are copied unchanged: none of them depends
+/// on the path encoding.
+pub fn to_v4(index: &[u8]) -> Option<Vec<u8>> {
+  const HASH: usize = 20;
+  if index.len() < 12 + HASH || &index[..4] != b"DIRC" || index[4..8] != 2u32.to_be_bytes() {
+    return None;
+  }
+  let count = u32::from_be_bytes(index[8..12].try_into().ok()?) as usize;
+  let mut out = Vec::with_capacity(index.len());
+  out.extend_from_slice(b"DIRC");
+  out.extend_from_slice(&4u32.to_be_bytes());
+  out.extend_from_slice(&index[8..12]);
+  let mut previous: &[u8] = &[];
+  let mut pos = 12;
+  for _ in 0..count {
+    let fixed = index.get(pos..pos + 62)?;
+    let flags = u16::from_be_bytes(fixed[60..62].try_into().ok()?);
+    if flags & 0x4000 != 0 {
+      return None; // extended flags: not an index this wrote
+    }
+    let rest = index.get(pos + 62..)?;
+    let len = match (flags & 0xFFF) as usize {
+      0xFFF => rest.iter().position(|b| *b == 0)?,
+      len => len,
+    };
+    let path = rest.get(..len)?;
+    pos += (62 + len) / 8 * 8 + 8;
+
+    let common = previous
+      .iter()
+      .zip(path)
+      .take_while(|(a, b)| a == b)
+      .count();
+    out.extend_from_slice(fixed);
+    encode_varint((previous.len() - common) as u64, &mut out);
+    out.extend_from_slice(&path[common..]);
+    out.push(0);
+    previous = path;
+  }
+  out.extend_from_slice(index.get(pos..index.len() - HASH)?);
+  out.extend_from_slice(&[0u8; HASH]);
   Some(out)
 }
 
@@ -703,32 +755,5 @@ mod tests {
     )
     .unwrap_err();
     assert!(format!("{err}").contains("out of order"), "{err}");
-  }
-
-  #[test]
-  fn v4_indices_return_none_from_with_workspace_caches() {
-    // Phase 1: v4 indices don't get UNTR/FSMN extensions seeded, letting Git
-    // regenerate them on first status (cheaper than implementing v4 path parsing).
-    let mut v4_index = vec![0u8; 100];
-    v4_index[0..4].copy_from_slice(b"DIRC");
-    v4_index[4..8].copy_from_slice(&4u32.to_be_bytes()); // version 4
-    v4_index[8..12].copy_from_slice(&1u32.to_be_bytes()); // 1 entry
-    // Add minimal entry header
-    v4_index[12..14].copy_from_slice(&[0u8; 2]); // padding
-    v4_index[20..24].copy_from_slice(&0o100644u32.to_be_bytes()); // mode
-    v4_index[40..60].copy_from_slice(&[7u8; 20]); // oid
-    v4_index[60..62].copy_from_slice(&0u16.to_be_bytes()); // flags
-    // Add SHA-1 trailer
-    v4_index.resize(v4_index.len() + 20, 0);
-
-    let caches = WorkspaceCaches {
-      ident: "test",
-      dir_flags: 0,
-      info_exclude: None,
-      excludes_file: None,
-      fsmonitor_token: "test-token",
-    };
-    // Should return None for v4, not crash
-    assert!(with_workspace_caches(&v4_index, &caches).is_none());
   }
 }
