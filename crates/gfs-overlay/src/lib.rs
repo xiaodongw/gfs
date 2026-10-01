@@ -35,7 +35,8 @@
 //! The one exception is a `write`. Its bytes are already in the content file,
 //! so the row's size and mtime move in memory only and the content id is
 //! marked dirty; the row is committed once, when the descriptor is released
-//! ([`Overlay::settle_content`]) or on `sync`. A daemon that dies with a dirty
+//! ([`Overlay::settle_content`]), lazily ([`Overlay::settle`]) on a mount
+//! whose kernel sends no `release`, or on `sync`. A daemon that dies with a dirty
 //! row leaves a journal row behind the file, and the next open reads the
 //! file's size and mtime back into the row — the file is the truth for the
 //! two fields it holds.
@@ -275,6 +276,10 @@ struct Inner {
   local_bytes: u64,
   /// The overlay logical clock: the last timestamp issued.
   clock: Timestamp,
+  /// Content ids no row names any more whose files were kept rather than
+  /// removed, for the caller to remove once nothing can read them (see
+  /// [`Overlay::defer_releases`]).
+  released: Vec<u64>,
   /// Paths whose row is gone and which [`Status`] can therefore never mention.
   /// See [`Overlay::vanished`].
   vanished: HashSet<Vec<u8>>,
@@ -313,6 +318,13 @@ struct Inner {
 
 pub struct Overlay {
   inner: Mutex<Inner>,
+  /// Whether released content files are handed to the caller
+  /// ([`Overlay::take_released`]) instead of removed. See
+  /// [`Overlay::defer_releases`].
+  defer: std::sync::atomic::AtomicBool,
+  /// Set when `released` is non-empty, so the caller's check after every
+  /// mutation costs a load, not the lock.
+  has_released: std::sync::atomic::AtomicBool,
   store: ContentStore,
   config: OverlayConfig,
   snapshot_time: Timestamp,
@@ -410,7 +422,16 @@ impl Overlay {
       if meta.len() != entry.size || file_mtime > entry.mtime {
         clock = gfs_types::time::overlay_time(Timestamp::now(), snapshot_time, Some(clock));
         entry.size = meta.len();
-        entry.mtime = entry.mtime.max(file_mtime);
+        // The file was written after the row was committed, so the row's
+        // mtime must move past what it recorded. The file's own mtime when it
+        // says so; otherwise the clock just advanced past every row -- a
+        // write landing within the filesystem's coarse timestamp granularity
+        // of the create leaves the file's mtime *behind* the row's.
+        entry.mtime = if file_mtime > entry.mtime {
+          file_mtime
+        } else {
+          clock
+        };
         entry.ctime = clock;
         corrections.push(Change::Put(entry.clone()));
       }
@@ -460,7 +481,10 @@ impl Overlay {
         unsynced: HashSet::new(),
         writers: HashMap::new(),
         stamps: HashMap::new(),
+        released: Vec::new(),
       }),
+      defer: std::sync::atomic::AtomicBool::new(false),
+      has_released: std::sync::atomic::AtomicBool::new(false),
       store,
       config,
       snapshot_time,
@@ -539,6 +563,102 @@ impl Overlay {
       return Err(e);
     }
     inner.journal.sync()
+  }
+
+  /// Commit every row a `write` moved ahead of the journal, without telling
+  /// fsmonitor: the writes already stamped their paths, and committing what
+  /// memory already holds changes nothing a reader can observe. Returns the
+  /// rows committed.
+  ///
+  /// The lazy settle a mount without `release` relies on (zero-message open):
+  /// called by the journal's consumers, at `forget`, and from a periodic
+  /// sweep, so the journal is never more than one sweep behind the content
+  /// files -- and recovery reads a row that is behind back off its file.
+  pub fn settle(&self) -> Result<Vec<OverlayEntry>> {
+    let mut inner = self.lock();
+    if inner.dirty.is_empty() {
+      return Ok(Vec::new());
+    }
+    let settled: Vec<OverlayEntry> = inner
+      .dirty
+      .iter()
+      .filter_map(|id| inner.by_content.get(id))
+      .filter_map(|path| inner.entries.get(path.as_slice()))
+      .cloned()
+      .collect();
+    inner.dirty.clear();
+    if settled.is_empty() {
+      return Ok(settled);
+    }
+    let changes = settled.iter().cloned().map(Change::Put).collect();
+    self.commit_with(&mut inner, changes, Vec::new(), None, false)?;
+    Ok(settled)
+  }
+
+  /// [`Overlay::settle`] for one content id. `None` when nothing was dirty or
+  /// no row names the content any more.
+  pub fn settle_one(&self, content_id: u64) -> Result<Option<OverlayEntry>> {
+    let mut inner = self.lock();
+    if !inner.dirty.remove(&content_id) {
+      return Ok(None);
+    }
+    let Some(entry) = inner
+      .by_content
+      .get(&content_id)
+      .and_then(|path| inner.entries.get(path.as_slice()))
+      .cloned()
+    else {
+      return Ok(None);
+    };
+    self.commit_with(
+      &mut inner,
+      vec![Change::Put(entry.clone())],
+      Vec::new(),
+      None,
+      false,
+    )?;
+    Ok(Some(entry))
+  }
+
+  /// Keep the content files no row names any more instead of removing them,
+  /// and hand their ids to [`Overlay::take_released`].
+  ///
+  /// For a mount whose kernel reads a file by inode with no descriptor of
+  /// the daemon's own behind it (zero-message open): an unlinked or
+  /// replaced file the kernel still holds must stay readable, and only the
+  /// caller knows when the kernel has let go (`forget`). The journal
+  /// invariant is unchanged -- a file is released after the row naming it is
+  /// gone -- only the removal moves to the caller.
+  pub fn defer_releases(&self, defer: bool) {
+    self
+      .defer
+      .store(defer, std::sync::atomic::Ordering::Relaxed);
+  }
+
+  /// The content ids released since the last call, under
+  /// [`Overlay::defer_releases`]. Cheap when there are none.
+  pub fn take_released(&self) -> Vec<u64> {
+    if !self
+      .has_released
+      .swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+      return Vec::new();
+    }
+    std::mem::take(&mut self.lock().released)
+  }
+
+  /// Remove a content file, or hand it to the caller under
+  /// [`Overlay::defer_releases`]. The row naming it is already gone.
+  fn release_file(&self, inner: &mut Inner, id: u64) {
+    inner.unsynced.remove(&id);
+    if self.defer.load(std::sync::atomic::Ordering::Relaxed) {
+      inner.released.push(id);
+      self
+        .has_released
+        .store(true, std::sync::atomic::Ordering::Release);
+    } else {
+      let _ = self.store.remove(id);
+    }
   }
 
   /// Point this overlay at a new base commit, discarding every edit except
@@ -655,6 +775,17 @@ impl Overlay {
     // during which no other mutation could run. Content ids are never
     // reused, so deleting exactly these later cannot touch a newer copy; a
     // crash first leaves orphans, which the next open's sweep removes.
+    if self.defer.load(std::sync::atomic::Ordering::Relaxed) {
+      inner
+        .released
+        .extend(previous.into_iter().filter(|id| !live.contains(id)));
+      if !inner.released.is_empty() {
+        self
+          .has_released
+          .store(true, std::sync::atomic::Ordering::Release);
+      }
+      return Ok(());
+    }
     let released: Vec<PathBuf> = previous
       .into_iter()
       .filter(|id| !live.contains(id))
@@ -973,8 +1104,7 @@ impl Overlay {
     // failed transaction would leave a live row pointing at nothing, which is
     // the one direction the store's invariant does not allow.
     for id in release {
-      inner.unsynced.remove(&id);
-      let _ = self.store.remove(id);
+      self.release_file(inner, id);
     }
     Ok(())
   }
@@ -1670,8 +1800,7 @@ impl Overlay {
     if inner.by_content.contains_key(&content_id) {
       return;
     }
-    inner.unsynced.remove(&content_id);
-    let _ = self.store.remove(content_id);
+    self.release_file(&mut inner, content_id);
   }
 
   /// Commit the row for content written through the daemon: the release of a
