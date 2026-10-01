@@ -55,7 +55,7 @@ async fn a_local_mount_presents_the_clone_commit_without_a_server() {
   assert!(differences.is_empty(), "{differences:?}");
 
   // The report says where the bytes come from, and the lease is not a thing.
-  let report = job.daemon.inspect();
+  let report = job.daemon.inspect(false);
   assert_eq!(
     report.local_clone.as_deref(),
     Some(clone.to_str().unwrap()),
@@ -213,7 +213,7 @@ async fn a_local_mount_reads_history_and_blame_from_the_clone() {
   assert!(log.0 && log.1.lines().count() == 2, "{}", log.1);
   assert!(blame.0 && blame.1.contains("second"), "{}", blame.1);
 
-  let report = job.daemon.inspect();
+  let report = job.daemon.inspect(false);
   assert_eq!(
     report.cache.fetches, 0,
     "nothing is copied into the blob cache in local mode: {:?}",
@@ -284,7 +284,7 @@ async fn writes_are_visible_by_size_before_close_and_to_git_after() {
   assert!(status.contains(" M README.md"), "{status}");
   assert!(status.contains("?? chunks.bin"), "{status}");
 
-  let stats = job.daemon.inspect().stats;
+  let stats = job.daemon.inspect(false).stats;
   if job.daemon.passthrough_active() {
     assert!(stats.passthrough_opens > 0, "{stats:?}");
   }
@@ -301,7 +301,7 @@ async fn a_prewarmed_local_mount_inflates_the_tree_in_the_background() {
   let report = loop {
     let report = job
       .daemon
-      .inspect()
+      .inspect(false)
       .prewarm
       .expect("a prewarm was asked for");
     if report.done || std::time::Instant::now() > deadline {
@@ -333,7 +333,7 @@ async fn a_checkout_back_to_the_pinned_commit_leaves_no_copies_behind() {
   let settle = |job: &Job| {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-      let report = job.daemon.inspect();
+      let report = job.daemon.inspect(false);
       if report.overlay.local_bytes == 0 || std::time::Instant::now() > deadline {
         return report;
       }
@@ -386,7 +386,7 @@ async fn a_checkout_back_to_the_pinned_commit_leaves_no_copies_behind() {
   })
   .await;
   assert_eq!(appended, b"# basic\nmore\n");
-  assert!(job.daemon.inspect().overlay.local_bytes > 0);
+  assert!(job.daemon.inspect(false).overlay.local_bytes > 0);
 
   // A checkout away and back.
   let plain = |ws: &std::path::Path| {
@@ -522,7 +522,7 @@ async fn gfs_switch_moves_a_local_view_between_branches_without_a_checkout() {
       .unwrap_or_default()
   };
   assert!(!old_line(&branches).contains('['), "{branches}");
-  assert_eq!(job.daemon.inspect().overlay.entries, 0);
+  assert_eq!(job.daemon.inspect(false).overlay.entries, 0);
 
   // A branch from the clone's branch by its remote-tracking name: it tracks
   // `local/old`, by the `local` refspec, as `git switch -c` would.

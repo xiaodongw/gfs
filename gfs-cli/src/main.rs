@@ -243,6 +243,8 @@ enum Command {
     state_dir: Option<PathBuf>,
     #[arg(long)]
     json: bool,
+    #[arg(long)]
+    trace: bool,
   },
 
   /// Daemon and lease health. Exits non-zero when the lease is not renewing.
@@ -617,7 +619,7 @@ fn inspect_here(workspace: &Option<PathBuf>) -> Result<gfs_mount::control::Mount
     "no --repo was given and this is not a GFS workspace, so there is nothing to \
      infer it from",
   )?;
-  match call(&state_dir, &Request::Inspect)? {
+  match call(&state_dir, &Request::Inspect { trace: false })? {
     Response::Inspect(report) => Ok(*report),
     _ => bail!("the daemon answered an inspect request with something else"),
   }
@@ -1465,9 +1467,10 @@ async fn main() -> Result<()> {
       workspace,
       state_dir,
       json,
+      trace,
     } => {
       let (_workspace, state_dir) = locate(workspace, state_dir)?;
-      let Response::Inspect(report) = call(&state_dir, &Request::Inspect)? else {
+      let Response::Inspect(report) = call(&state_dir, &Request::Inspect { trace: *trace })? else {
         bail!("the daemon answered an inspect request with something else");
       };
       if *json {
@@ -1687,7 +1690,7 @@ async fn main() -> Result<()> {
       let (_workspace, state_dir) = locate(workspace, state_dir)?;
       // The repository this view is on, read from the daemon rather than asked
       // for: a caller standing in a workspace should not have to name it again.
-      let Response::Inspect(report) = call(&state_dir, &Request::Inspect)? else {
+      let Response::Inspect(report) = call(&state_dir, &Request::Inspect { trace: false })? else {
         bail!("the daemon answered an inspect request with something else");
       };
 
@@ -1812,7 +1815,7 @@ async fn main() -> Result<()> {
       state_dir,
     } => {
       let (_workspace, state_dir) = locate(workspace, state_dir)?;
-      let Response::Inspect(report) = call(&state_dir, &Request::Inspect)? else {
+      let Response::Inspect(report) = call(&state_dir, &Request::Inspect { trace: false })? else {
         bail!("the daemon answered an inspect request with something else");
       };
       let Response::CommitPlan(plan) = call(&state_dir, &Request::CommitPlan)? else {
@@ -1873,7 +1876,7 @@ async fn main() -> Result<()> {
       state_dir,
     } => {
       let (_workspace, state_dir) = locate(workspace, state_dir)?;
-      let Response::Inspect(report) = call(&state_dir, &Request::Inspect)? else {
+      let Response::Inspect(report) = call(&state_dir, &Request::Inspect { trace: false })? else {
         bail!("the daemon answered an inspect request with something else");
       };
       // The daemon knows which work branch this view is on; requiring the caller

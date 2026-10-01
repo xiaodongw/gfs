@@ -71,7 +71,7 @@ async fn a_fresh_workspace_reads_clean_through_stock_git() {
   // The log walk above read pack data through this workspace's own odb view,
   // so the traffic is attributed to this job — the gap ADR 0009's amendment
   // recorded ("counted per repository, not per job") is closed.
-  let report = job.daemon.inspect();
+  let report = job.daemon.inspect(false);
   assert!(
     report.odb_job.bytes_fetched > 0,
     "history reads must be attributed to the job: {:?}",

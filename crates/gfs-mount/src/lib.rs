@@ -55,6 +55,7 @@ pub mod search;
 pub mod session;
 pub mod source;
 pub mod state;
+pub mod trace;
 
 pub use cache::{BlobCache, CacheStats, Hydration};
 pub use client::SnapshotClient;

@@ -649,6 +649,8 @@ pub struct Gfs {
   backings: Mutex<BackingCache>,
   writers: Mutex<HashMap<u64, (usize, Arc<std::fs::File>)>>,
   writer_count: AtomicUsize,
+  /// Request trace ring and per-opcode counters.
+  pub trace: Arc<crate::trace::RequestTrace>,
 }
 
 impl std::fmt::Debug for Gfs {
@@ -700,6 +702,7 @@ impl Gfs {
       backings: Mutex::new(BackingCache::default()),
       writers: Mutex::new(HashMap::new()),
       writer_count: AtomicUsize::new(0),
+      trace: Arc::new(crate::trace::RequestTrace::default()),
     })
   }
 
@@ -835,6 +838,81 @@ impl Gfs {
 
   fn bump(&self, f: impl FnOnce(&mut FsStats)) {
     f(&mut self.stats.lock().expect("fs stats"));
+  }
+
+  /// Record a FUSE request in the trace ring. The opcode name, inode, and pid are
+  /// recorded along with elapsed time in microseconds and the errno result.
+  /// Context flags control which counters are incremented.
+  fn record_trace(
+    &self,
+    opcode: &str,
+    inode: u64,
+    pid: u32,
+    elapsed: Duration,
+    errno: i32,
+    is_negative_lookup: bool,
+    is_git_getattr: bool,
+    is_git_lookup: bool,
+    is_open: bool,
+  ) {
+    let latency_us = elapsed.as_micros() as u64;
+    self.trace.record(
+      opcode,
+      inode,
+      pid,
+      latency_us,
+      errno,
+      is_negative_lookup,
+      is_git_getattr,
+      is_git_lookup,
+      is_open,
+    );
+  }
+
+  /// Convert a fuser::Errno to its raw libc error code for tracing.
+  fn errno_to_i32(e: fuser::Errno) -> i32 {
+    match e {
+      fuser::Errno::EACCES => libc::EACCES,
+      fuser::Errno::EAGAIN => libc::EAGAIN,
+      fuser::Errno::EIO => libc::EIO,
+      fuser::Errno::EBUSY => libc::EBUSY,
+      fuser::Errno::ECANCELED => libc::ECANCELED,
+      fuser::Errno::EDESTADDRREQ => libc::EDESTADDRREQ,
+      fuser::Errno::EEXIST => libc::EEXIST,
+      fuser::Errno::EFAULT => libc::EFAULT,
+      fuser::Errno::EFBIG => libc::EFBIG,
+      fuser::Errno::EINTR => libc::EINTR,
+      fuser::Errno::EINVAL => libc::EINVAL,
+      fuser::Errno::EISDIR => libc::EISDIR,
+      fuser::Errno::ELOOP => libc::ELOOP,
+      fuser::Errno::EMFILE => libc::EMFILE,
+      fuser::Errno::EMLINK => libc::EMLINK,
+      fuser::Errno::ENAMETOOLONG => libc::ENAMETOOLONG,
+      fuser::Errno::ENODEV => libc::ENODEV,
+      fuser::Errno::ENOENT => libc::ENOENT,
+      fuser::Errno::ENOMEM => libc::ENOMEM,
+      fuser::Errno::ENOSPC => libc::ENOSPC,
+      fuser::Errno::ENOSYS => libc::ENOSYS,
+      fuser::Errno::ENOTDIR => libc::ENOTDIR,
+      fuser::Errno::ENOTEMPTY => libc::ENOTEMPTY,
+      fuser::Errno::ENOTTY => libc::ENOTTY,
+      fuser::Errno::ENXIO => libc::ENXIO,
+      fuser::Errno::EOPNOTSUPP => libc::EOPNOTSUPP,
+      fuser::Errno::EOVERFLOW => libc::EOVERFLOW,
+      fuser::Errno::EPERM => libc::EPERM,
+      fuser::Errno::EPIPE => libc::EPIPE,
+      fuser::Errno::ERANGE => libc::ERANGE,
+      fuser::Errno::EROFS => libc::EROFS,
+      fuser::Errno::ESPIPE => libc::ESPIPE,
+      fuser::Errno::ESRCH => libc::ESRCH,
+      fuser::Errno::ESTALE => libc::ESTALE,
+      fuser::Errno::ETIMEDOUT => libc::ETIMEDOUT,
+      fuser::Errno::ETXTBSY => libc::ETXTBSY,
+      fuser::Errno::EWOULDBLOCK => libc::EWOULDBLOCK,
+      fuser::Errno::EXDEV => libc::EXDEV,
+      fuser::Errno::EDQUOT => libc::EDQUOT,
+      _ => libc::EIO,
+    }
   }
 
   fn attr(&self, record: &Record) -> FileAttr {
@@ -2254,11 +2332,19 @@ impl Filesystem for GfsFilesystem {
     Ok(())
   }
 
-  fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEntry) {
+  fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEntry) {
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
+    let pid = req.pid();
+    let start = std::time::Instant::now();
+    let parent_ino = parent.0;
     self.spawn(async move {
-      let Some(parent) = fs.record(parent.0) else {
+      let mut is_negative = false;
+      let mut is_git_lookup = false;
+      let mut errno_result = 0;
+
+      let Some(parent) = fs.record(parent_ino) else {
+        fs.record_trace("lookup", parent_ino, pid, start.elapsed(), libc::ESTALE as i32, false, false, false, false);
         return reply.error(Errno::ESTALE);
       };
 
@@ -2266,6 +2352,7 @@ impl Filesystem for GfsFilesystem {
       // `.git` entry could not shadow it. Git refuses to record one, but the
       // ordering costs nothing and removes the question.
       if Gfs::routes_to_git(&parent, &name) {
+        is_git_lookup = true;
         let path = parent.path.join(&name);
         let parent_rel = git_rel(&parent.path).unwrap_or_default().to_vec();
         match fs.lookup_git(&path).await {
@@ -2276,13 +2363,16 @@ impl Filesystem for GfsFilesystem {
               .expect("inode table")
               .insert_lookup(path, node);
             fs.bump(|s| s.lookups += 1);
+            fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, false, false, is_git_lookup, false);
             reply.entry(&fs.config.git_ttl, &fs.attr(&record), generation(&record));
           }
           Ok(None) => {
             fs.bump(|s| s.negative_lookups += 1);
+            is_negative = true;
             // The negative dentry ADR 0011 requires on the object namespace:
             // Git probes thousands of absent loose objects per command, and
             // this is what keeps the repeats inside the kernel.
+            fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, is_negative, false, is_git_lookup, false);
             reply.entry(
               &fs.git_negative_ttl(&parent_rel),
               &negative_attr(),
@@ -2291,6 +2381,8 @@ impl Filesystem for GfsFilesystem {
           }
           Err(errno) => {
             fs.bump(|s| s.errors += 1);
+            errno_result = Gfs::errno_to_i32(errno);
+            fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, false, false, is_git_lookup, false);
             reply.error(errno);
           }
         }
@@ -2310,21 +2402,27 @@ impl Filesystem for GfsFilesystem {
             .expect("inode table")
             .insert_lookup(path, node);
           fs.bump(|s| s.lookups += 1);
+          fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, is_negative, false, false, false);
           reply.entry(&fs.config.ttl, &fs.attr(&record), generation(&record));
         }
         Ok(None) => {
           fs.bump(|s| s.negative_lookups += 1);
+          is_negative = true;
           *fs.last_negative.lock().expect("last negative") = Some(std::time::Instant::now());
           // A negative entry with a TTL, which is what an immutable commit
           // permits: the kernel stops asking. Signalled by inode zero, the
           // low-level FUSE convention -- `reply.error(ENOENT)` would be correct
           // but would force an upcall for every repeated miss, and a compiler
           // searching an include path produces thousands of them.
+          fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, is_negative, false, false, false);
           reply.entry(&fs.config.negative_ttl, &negative_attr(), GENERATION);
         }
         Err(e) => {
           fs.bump(|s| s.errors += 1);
-          reply.error(errno_of(&e));
+          let errno = errno_of(&e);
+          errno_result = Gfs::errno_to_i32(errno);
+          fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, false, false, false, false);
+          reply.error(errno);
         }
       }
     });
@@ -2341,7 +2439,7 @@ impl Filesystem for GfsFilesystem {
 
   fn getattr(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     _fh: Option<FileHandle>,
     reply: fuser::ReplyAttr,
@@ -2351,11 +2449,15 @@ impl Filesystem for GfsFilesystem {
     // kernel aware of the inode, and a mutation replies with the attributes it
     // produced. Git passthrough entries re-stat instead — the real file's
     // size and mtime move under lockfile churn, and Git compares them.
+    let pid = req.pid();
+    let start = std::time::Instant::now();
     match self.fs.record(ino.0) {
       Some(record) if record.node.is_git() => {
         let fs = Arc::clone(&self.fs);
         self.spawn(async move {
+          let is_git_getattr = true;
           let Some(rel) = git_rel(&record.path).map(<[u8]>::to_vec) else {
+            fs.record_trace("getattr", ino.0, pid, start.elapsed(), libc::ESTALE as i32, false, is_git_getattr, false, false);
             return reply.error(Errno::ESTALE);
           };
           let git = Arc::clone(&fs.git);
@@ -2367,17 +2469,36 @@ impl Filesystem for GfsFilesystem {
                 table.get(record.ino).cloned()
               };
               match refreshed {
-                Some(record) => reply.attr(&fs.config.git_ttl, &fs.attr(&record)),
-                None => reply.error(Errno::ESTALE),
+                Some(record) => {
+                  fs.record_trace("getattr", ino.0, pid, start.elapsed(), 0, false, is_git_getattr, false, false);
+                  reply.attr(&fs.config.git_ttl, &fs.attr(&record));
+                }
+                None => {
+                  fs.record_trace("getattr", ino.0, pid, start.elapsed(), libc::ESTALE as i32, false, is_git_getattr, false, false);
+                  reply.error(Errno::ESTALE);
+                }
               }
             }
-            Ok(Err(e)) => reply.error(errno_io(&e)),
-            Err(_) => reply.error(Errno::EIO),
+            Ok(Err(e)) => {
+              let errno = errno_io(&e);
+              fs.record_trace("getattr", ino.0, pid, start.elapsed(), Gfs::errno_to_i32(errno), false, is_git_getattr, false, false);
+              reply.error(errno);
+            }
+            Err(_) => {
+              fs.record_trace("getattr", ino.0, pid, start.elapsed(), libc::EIO as i32, false, is_git_getattr, false, false);
+              reply.error(Errno::EIO);
+            }
           }
         });
       }
-      Some(record) => reply.attr(&self.fs.config.ttl, &self.fs.attr(&record)),
-      None => reply.error(Errno::ESTALE),
+      Some(record) => {
+        self.fs.record_trace("getattr", ino.0, pid, start.elapsed(), 0, false, false, false, false);
+        reply.attr(&self.fs.config.ttl, &self.fs.attr(&record));
+      }
+      None => {
+        self.fs.record_trace("getattr", ino.0, pid, start.elapsed(), libc::ESTALE as i32, false, false, false, false);
+        reply.error(Errno::ESTALE);
+      }
     }
   }
 
@@ -2442,7 +2563,7 @@ impl Filesystem for GfsFilesystem {
     });
   }
 
-  fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: fuser::ReplyOpen) {
+  fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: fuser::ReplyOpen) {
     if self.fs.config.zero_message_open {
       // The kernel records that this filesystem has no `open` and never sends
       // another (nor a `release`); see `FsConfig::zero_message_open`.
@@ -2451,8 +2572,11 @@ impl Filesystem for GfsFilesystem {
     let fs = Arc::clone(&self.fs);
     let writable = flags.acc_mode() != OpenAccMode::O_RDONLY;
     let truncating = flags.0 & libc::O_TRUNC != 0;
+    let pid = req.pid();
+    let start = std::time::Instant::now();
     self.spawn(async move {
       let Some(record) = fs.record(ino.0) else {
+        fs.record_trace("open", ino.0, pid, start.elapsed(), libc::ESTALE as i32, false, false, false, true);
         return reply.error(Errno::ESTALE);
       };
       if writable && record.node.is_odb() {
@@ -2562,9 +2686,13 @@ impl Filesystem for GfsFilesystem {
       match &*state {
         FileState::Kernel { backing, .. } => {
           fs.bump(|s| s.passthrough_opens += 1);
+          fs.record_trace("open", ino.0, pid, start.elapsed(), 0, false, false, false, true);
           reply.opened_passthrough(FileHandle(handle), flags, &backing.id)
         }
-        _ => reply.opened(FileHandle(handle), flags),
+        _ => {
+          fs.record_trace("open", ino.0, pid, start.elapsed(), 0, false, false, false, true);
+          reply.opened(FileHandle(handle), flags);
+        }
       }
     });
   }

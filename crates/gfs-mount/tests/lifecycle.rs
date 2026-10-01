@@ -34,14 +34,14 @@ async fn a_mounted_workspace_is_published_and_described() {
   let link = on_fs(move || std::fs::read_link(&workspace)).await;
   assert!(link.is_err(), "the workspace is a directory, not a symlink");
 
-  let Response::Inspect(report) = job.call(Request::Inspect).await else {
+  let Response::Inspect(report) = job.call(Request::Inspect { trace: false }).await else {
     panic!("expected an inspect report");
   };
   assert_eq!(report.generation, 1);
   assert!(!report.read_only, "the workspace is writable from M3");
   assert_eq!(report.overlay.entries, 0, "a fresh mount has no edits");
   assert!(report.publication.starts_with("direct("));
-  assert_eq!(report.commit, job.daemon.inspect().commit);
+  assert_eq!(report.commit, job.daemon.inspect(false).commit);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -166,7 +166,7 @@ async fn refresh_repins_in_place_and_keeps_the_workspace_path_and_open_handles()
 
   // One pin, one lease. Nothing is left alive alongside it to be reaped, which
   // is what the retiring-generation machinery used to exist for.
-  let Response::Inspect(report) = job.call(Request::Inspect).await else {
+  let Response::Inspect(report) = job.call(Request::Inspect { trace: false }).await else {
     panic!("expected an inspect report");
   };
   assert_eq!(report.generation, 2);
@@ -327,7 +327,7 @@ async fn a_repin_rebinds_the_one_overlay_rather_than_accumulating_databases() {
   // Dirty it, so the rebind has rows to discard.
   let ws = job.workspace.clone();
   on_fs(move || std::fs::write(ws.join("src/main.rs"), b"local edit\n").unwrap()).await;
-  let Response::Inspect(report) = job.call(Request::Inspect).await else {
+  let Response::Inspect(report) = job.call(Request::Inspect { trace: false }).await else {
     panic!("expected an inspect report");
   };
   assert!(report.overlay.entries > 0, "the edit made a row");
@@ -344,7 +344,7 @@ async fn a_repin_rebinds_the_one_overlay_rather_than_accumulating_databases() {
     panic!("expected a re-pin report");
   };
 
-  let Response::Inspect(after) = job.call(Request::Inspect).await else {
+  let Response::Inspect(after) = job.call(Request::Inspect { trace: false }).await else {
     panic!("expected an inspect report");
   };
   assert_eq!(after.overlay.entries, 0, "the rebind cleared the rows");

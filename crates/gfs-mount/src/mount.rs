@@ -718,8 +718,16 @@ impl Mount {
       .health()
   }
 
-  pub fn inspect(&self) -> MountReport {
+  pub fn inspect(&self, include_trace: bool) -> MountReport {
     let current = self.current.lock().expect("current pin");
+    let (trace, trace_process_stats) = if include_trace {
+      (
+        self.fs.trace.recent_entries(None),
+        self.fs.trace.process_counters(Some(32)),
+      )
+    } else {
+      (Vec::new(), Vec::new())
+    };
     MountReport {
       mount_id: current.monitor.mount_id().as_str().to_owned(),
       repository_id: self.config.repository_id.as_str().to_owned(),
@@ -755,6 +763,8 @@ impl Mount {
       live_inodes: self.fs.inode_counts().0,
       assigned_inodes: self.fs.inode_counts().1,
       prewarm: self.prewarm.as_ref().map(|p| p.report()),
+      trace,
+      trace_process_stats,
     }
   }
 
@@ -2550,7 +2560,7 @@ impl Mount {
 
   async fn handle(self: &Arc<Self>, request: Request) -> Response {
     match request {
-      Request::Inspect => Response::Inspect(Box::new(self.inspect())),
+      Request::Inspect { trace } => Response::Inspect(Box::new(self.inspect(trace))),
       Request::Health => Response::Health(self.health()),
       Request::Refresh => match self.refresh().await {
         Ok(report) => Response::Refresh(report),

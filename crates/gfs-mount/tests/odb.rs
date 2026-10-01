@@ -69,7 +69,7 @@ async fn stock_git_walks_history_through_the_projection() {
   assert_eq!(kind.trim(), "commit");
   assert!(ok_show, "{show}");
 
-  let report = job.daemon.inspect();
+  let report = job.daemon.inspect(false);
   assert!(
     report.odb.blocks_fetched > 0,
     "history must have read something"
@@ -98,12 +98,12 @@ async fn a_second_read_is_served_from_cached_blocks() {
   let ws = job.workspace.clone();
   let (ok, out) = on_fs(move || git_in(&ws, &["log", "--oneline"])).await;
   assert!(ok, "{out}");
-  let first = job.daemon.inspect().odb;
+  let first = job.daemon.inspect(false).odb;
 
   let ws = job.workspace.clone();
   let (ok, out) = on_fs(move || git_in(&ws, &["log", "--oneline"])).await;
   assert!(ok, "{out}");
-  let second = job.daemon.inspect().odb;
+  let second = job.daemon.inspect(false).odb;
 
   assert_eq!(
     second.blocks_fetched, first.blocks_fetched,

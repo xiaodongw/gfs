@@ -48,7 +48,12 @@ use crate::lease::{HealthState, LeaseHealth};
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
   /// Everything about the mount, for humans and for the orchestrator.
-  Inspect,
+  #[serde(rename_all = "snake_case")]
+  Inspect {
+    /// Include recent FUSE request trace entries.
+    #[serde(default)]
+    trace: bool,
+  },
   /// Just the lease and daemon health. Separate from `Inspect` because a
   /// liveness probe runs constantly and should not pay for the rest.
   Health,
@@ -221,6 +226,12 @@ pub struct MountReport {
   /// The background prewarm (`gfs mount --local --prewarm`), when one ran.
   #[serde(default)]
   pub prewarm: Option<PrewarmReport>,
+  /// Recent request trace entries (only when --trace is requested).
+  #[serde(default)]
+  pub trace: Vec<crate::trace::TraceEntry>,
+  /// Per-pid request counters (only when --trace is requested).
+  #[serde(default)]
+  pub trace_process_stats: Vec<crate::trace::ProcessCounters>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]

@@ -27,7 +27,7 @@ fn decode(encoded: &str) -> Vec<u8> {
 /// The counters `gfs inspect` prints as `hydration`, which is the one number
 /// that cannot be faked by a plausible-looking answer.
 async fn hydration(job: &Job) -> gfs_mount::cache::CacheStats {
-  let Response::Inspect(report) = job.call(Request::Inspect).await else {
+  let Response::Inspect(report) = job.call(Request::Inspect { trace: false }).await else {
     panic!("expected an inspect report");
   };
   report.cache

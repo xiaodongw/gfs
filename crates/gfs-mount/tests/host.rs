@@ -39,8 +39,8 @@ async fn two_workspaces_on_one_host_are_served_independently() {
   assert!(control::is_live(
     &gfs_mount::state::workspace_control_socket(&second_workspace)
   ));
-  assert_ne!(job.daemon.inspect().mount_id, second.inspect().mount_id);
-  assert_eq!(job.daemon.inspect().daemon_pid, second.inspect().daemon_pid);
+  assert_ne!(job.daemon.inspect(false).mount_id, second.inspect(false).mount_id);
+  assert_eq!(job.daemon.inspect(false).daemon_pid, second.inspect(false).daemon_pid);
 
   // Unmounting one must not disturb the other. This is the property the old
   // one-process-per-mount model got for free and the host has to earn.
@@ -94,13 +94,13 @@ async fn two_mounts_of_one_repository_share_a_blob_cache() {
 
   let first = job.workspace.clone();
   on_fs(move || std::fs::read(first.join("README.md")).unwrap()).await;
-  let after_first = job.daemon.inspect().cache;
+  let after_first = job.daemon.inspect(false).cache;
   assert_eq!(after_first.fetches, 1);
   assert!(after_first.bytes_fetched > 0);
 
   let b = second_workspace.clone();
   on_fs(move || std::fs::read(b.join("README.md")).unwrap()).await;
-  let after_second = second.inspect().cache;
+  let after_second = second.inspect(false).cache;
 
   assert_eq!(
     after_second.bytes_fetched, after_first.bytes_fetched,
@@ -135,7 +135,7 @@ async fn the_host_socket_reports_and_tears_down_its_mounts() {
   assert_eq!(mounts.len(), 2);
   assert!(mounts
     .iter()
-    .all(|m| m.commit == job.daemon.inspect().commit));
+    .all(|m| m.commit == job.daemon.inspect(false).commit));
 
   let destroy = HostRequest::DestroyMount {
     workspace: second_workspace.clone(),
