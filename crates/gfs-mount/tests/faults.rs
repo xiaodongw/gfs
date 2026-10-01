@@ -248,9 +248,9 @@ async fn unmounting_with_open_descriptors_does_not_lose_a_committed_write() {
     &job.state_dir.join("overlay"),
     &gfs_overlay::Binding {
       repository_id: backend.repo_id.as_str().to_owned(),
-      base_commit: job.daemon.inspect(false).commit,
+      base_commit: job.daemon.inspect().commit,
     },
-    job.daemon.inspect(false).snapshot_time,
+    job.daemon.inspect().snapshot_time,
     gfs_overlay::OverlayConfig::default(),
   )
   .expect("the overlay reopens after an unmount with open handles");
@@ -306,7 +306,7 @@ async fn a_daemon_restart_resumes_the_workspace_it_left() {
 
   assert_eq!(content, b"written before the restart\n");
   assert!(missing, "the deletion survived too: {names:?}");
-  assert_eq!(resumed.daemon.inspect(false).overlay.entries, 2);
+  assert_eq!(resumed.daemon.inspect().overlay.entries, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

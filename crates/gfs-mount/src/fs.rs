@@ -73,6 +73,7 @@ use gfs_types::{BytePath, EntryKind, ObjectId, Timestamp, TreeEntryInfo};
 
 use crate::attr::{attr_of, errno_of, errno_of_overlay, Ownership};
 use crate::cache::{BlobCache, CacheStats};
+use crate::trace::{Op, Span};
 use crate::inode::{InodeTable, Node, Record, ROOT_INO};
 use crate::listing::Listing;
 use crate::passthrough::{
@@ -649,7 +650,7 @@ pub struct Gfs {
   backings: Mutex<BackingCache>,
   writers: Mutex<HashMap<u64, (usize, Arc<std::fs::File>)>>,
   writer_count: AtomicUsize,
-  /// Request trace ring and per-opcode counters.
+  /// Every request the kernel sent, for `gfs inspect --trace`.
   pub trace: Arc<crate::trace::RequestTrace>,
 }
 
@@ -702,7 +703,7 @@ impl Gfs {
       backings: Mutex::new(BackingCache::default()),
       writers: Mutex::new(HashMap::new()),
       writer_count: AtomicUsize::new(0),
-      trace: Arc::new(crate::trace::RequestTrace::default()),
+      trace: Arc::default(),
     })
   }
 
@@ -838,77 +839,6 @@ impl Gfs {
 
   fn bump(&self, f: impl FnOnce(&mut FsStats)) {
     f(&mut self.stats.lock().expect("fs stats"));
-  }
-
-  /// Record a FUSE request in the trace ring. The opcode name, inode, and pid are
-  /// recorded along with elapsed time in microseconds and the errno result.
-  /// Context flags control which counters are incremented.
-  /// Record a FUSE request in the trace ring.
-  /// op: operation type
-  /// ino: inode number
-  /// pid: process id
-  /// elapsed: time taken
-  /// outcome: success, negative, or error code
-  /// is_negative_lookup: true if a lookup returned negative
-  /// is_git_op: true if in the .git subtree
-  fn record_trace(
-    &self,
-    op: crate::trace::Op,
-    ino: u64,
-    pid: u32,
-    elapsed: Duration,
-    outcome: crate::trace::Outcome,
-    is_negative_lookup: bool,
-    is_git_op: bool,
-  ) {
-    let latency_us = elapsed.as_micros() as u64;
-    self.trace.record(op, ino, pid, latency_us, outcome, is_negative_lookup, is_git_op);
-  }
-
-  /// Convert a fuser::Errno to its raw libc error code for tracing.
-  fn errno_to_i32(e: fuser::Errno) -> i32 {
-    match e {
-      fuser::Errno::EACCES => libc::EACCES,
-      fuser::Errno::EAGAIN => libc::EAGAIN,
-      fuser::Errno::EIO => libc::EIO,
-      fuser::Errno::EBUSY => libc::EBUSY,
-      fuser::Errno::ECANCELED => libc::ECANCELED,
-      fuser::Errno::EDESTADDRREQ => libc::EDESTADDRREQ,
-      fuser::Errno::EEXIST => libc::EEXIST,
-      fuser::Errno::EFAULT => libc::EFAULT,
-      fuser::Errno::EFBIG => libc::EFBIG,
-      fuser::Errno::EINTR => libc::EINTR,
-      fuser::Errno::EINVAL => libc::EINVAL,
-      fuser::Errno::EISDIR => libc::EISDIR,
-      fuser::Errno::ELOOP => libc::ELOOP,
-      fuser::Errno::EMFILE => libc::EMFILE,
-      fuser::Errno::EMLINK => libc::EMLINK,
-      fuser::Errno::ENAMETOOLONG => libc::ENAMETOOLONG,
-      fuser::Errno::ENODEV => libc::ENODEV,
-      fuser::Errno::ENOENT => libc::ENOENT,
-      fuser::Errno::ENOMEM => libc::ENOMEM,
-      fuser::Errno::ENOSPC => libc::ENOSPC,
-      fuser::Errno::ENOSYS => libc::ENOSYS,
-      fuser::Errno::ENOTDIR => libc::ENOTDIR,
-      fuser::Errno::ENOTEMPTY => libc::ENOTEMPTY,
-      fuser::Errno::ENOTTY => libc::ENOTTY,
-      fuser::Errno::ENXIO => libc::ENXIO,
-      fuser::Errno::EOPNOTSUPP => libc::EOPNOTSUPP,
-      fuser::Errno::EOVERFLOW => libc::EOVERFLOW,
-      fuser::Errno::EPERM => libc::EPERM,
-      fuser::Errno::EPIPE => libc::EPIPE,
-      fuser::Errno::ERANGE => libc::ERANGE,
-      fuser::Errno::EROFS => libc::EROFS,
-      fuser::Errno::ESPIPE => libc::ESPIPE,
-      fuser::Errno::ESRCH => libc::ESRCH,
-      fuser::Errno::ESTALE => libc::ESTALE,
-      fuser::Errno::ETIMEDOUT => libc::ETIMEDOUT,
-      fuser::Errno::ETXTBSY => libc::ETXTBSY,
-      fuser::Errno::EWOULDBLOCK => libc::EWOULDBLOCK,
-      fuser::Errno::EXDEV => libc::EXDEV,
-      fuser::Errno::EDQUOT => libc::EDQUOT,
-      _ => libc::EIO,
-    }
   }
 
   fn attr(&self, record: &Record) -> FileAttr {
@@ -2214,6 +2144,11 @@ impl GfsFilesystem {
   /// spawned task is polled once unconditionally, and every primitive the
   /// futures here wait on re-registers whichever waker the current poll
   /// carries -- the `Future` contract, not a property of one crate.
+  /// Open the trace span for one request; see [`crate::trace`].
+  fn span(&self, op: Op, req: &Request, ino: INodeNo) -> Span {
+    self.fs.trace.span(op, ino.0, req.pid())
+  }
+
   fn spawn<F>(&self, future: F)
   where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -2329,22 +2264,11 @@ impl Filesystem for GfsFilesystem {
   }
 
   fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEntry) {
+    let mut span = self.span(Op::Lookup, req, parent);
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
-    let pid = req.pid();
-    let start = std::time::Instant::now();
-    let parent_ino = parent.0;
     self.spawn(async move {
-      let Some(parent) = fs.record(parent_ino) else {
-        fs.record_trace(
-          crate::trace::Op::Lookup,
-          parent_ino,
-          pid,
-          start.elapsed(),
-          crate::trace::Outcome::Err(libc::ESTALE as i32),
-          false,
-          false,
-        );
+      let Some(parent) = fs.record(parent.0) else {
         return reply.error(Errno::ESTALE);
       };
 
@@ -2352,6 +2276,7 @@ impl Filesystem for GfsFilesystem {
       // `.git` entry could not shadow it. Git refuses to record one, but the
       // ordering costs nothing and removes the question.
       if Gfs::routes_to_git(&parent, &name) {
+        span.git();
         let path = parent.path.join(&name);
         let parent_rel = git_rel(&parent.path).unwrap_or_default().to_vec();
         match fs.lookup_git(&path).await {
@@ -2362,31 +2287,14 @@ impl Filesystem for GfsFilesystem {
               .expect("inode table")
               .insert_lookup(path, node);
             fs.bump(|s| s.lookups += 1);
-            fs.record_trace(
-              crate::trace::Op::Lookup,
-              parent_ino,
-              pid,
-              start.elapsed(),
-              crate::trace::Outcome::Ok,
-              false,
-              true,
-            );
             reply.entry(&fs.config.git_ttl, &fs.attr(&record), generation(&record));
           }
           Ok(None) => {
             fs.bump(|s| s.negative_lookups += 1);
+            span.negative();
             // The negative dentry ADR 0011 requires on the object namespace:
             // Git probes thousands of absent loose objects per command, and
             // this is what keeps the repeats inside the kernel.
-            fs.record_trace(
-              crate::trace::Op::Lookup,
-              parent_ino,
-              pid,
-              start.elapsed(),
-              crate::trace::Outcome::Negative,
-              true,
-              true,
-            );
             reply.entry(
               &fs.git_negative_ttl(&parent_rel),
               &negative_attr(),
@@ -2395,16 +2303,6 @@ impl Filesystem for GfsFilesystem {
           }
           Err(errno) => {
             fs.bump(|s| s.errors += 1);
-            let errno_code = Gfs::errno_to_i32(errno);
-            fs.record_trace(
-              crate::trace::Op::Lookup,
-              parent_ino,
-              pid,
-              start.elapsed(),
-              crate::trace::Outcome::Err(errno_code),
-              false,
-              true,
-            );
             reply.error(errno);
           }
         }
@@ -2424,56 +2322,29 @@ impl Filesystem for GfsFilesystem {
             .expect("inode table")
             .insert_lookup(path, node);
           fs.bump(|s| s.lookups += 1);
-          fs.record_trace(
-            crate::trace::Op::Lookup,
-            parent_ino,
-            pid,
-            start.elapsed(),
-            crate::trace::Outcome::Ok,
-            false,
-            false,
-          );
           reply.entry(&fs.config.ttl, &fs.attr(&record), generation(&record));
         }
         Ok(None) => {
           fs.bump(|s| s.negative_lookups += 1);
+          span.negative();
           *fs.last_negative.lock().expect("last negative") = Some(std::time::Instant::now());
           // A negative entry with a TTL, which is what an immutable commit
           // permits: the kernel stops asking. Signalled by inode zero, the
           // low-level FUSE convention -- `reply.error(ENOENT)` would be correct
           // but would force an upcall for every repeated miss, and a compiler
           // searching an include path produces thousands of them.
-          fs.record_trace(
-            crate::trace::Op::Lookup,
-            parent_ino,
-            pid,
-            start.elapsed(),
-            crate::trace::Outcome::Negative,
-            true,
-            false,
-          );
           reply.entry(&fs.config.negative_ttl, &negative_attr(), GENERATION);
         }
         Err(e) => {
           fs.bump(|s| s.errors += 1);
-          let errno = errno_of(&e);
-          let errno_code = Gfs::errno_to_i32(errno);
-          fs.record_trace(
-            crate::trace::Op::Lookup,
-            parent_ino,
-            pid,
-            start.elapsed(),
-            crate::trace::Outcome::Err(errno_code),
-            false,
-            false,
-          );
-          reply.error(errno);
+          reply.error(errno_of(&e));
         }
       }
     });
   }
 
-  fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+  fn forget(&self, req: &Request, ino: INodeNo, nlookup: u64) {
+    let _span = self.span(Op::Forget, req, ino);
     self
       .fs
       .inodes
@@ -2489,27 +2360,19 @@ impl Filesystem for GfsFilesystem {
     _fh: Option<FileHandle>,
     reply: fuser::ReplyAttr,
   ) {
+    let mut span = self.span(Op::Getattr, req, ino);
     // Answered inline for the merged view: it never touches the network.
     // Everything `getattr` needs was recorded by the `lookup` that made the
     // kernel aware of the inode, and a mutation replies with the attributes it
     // produced. Git passthrough entries re-stat instead — the real file's
     // size and mtime move under lockfile churn, and Git compares them.
-    let pid = req.pid();
-    let start = std::time::Instant::now();
     match self.fs.record(ino.0) {
       Some(record) if record.node.is_git() => {
+        span.git();
         let fs = Arc::clone(&self.fs);
         self.spawn(async move {
+          let _span = span;
           let Some(rel) = git_rel(&record.path).map(<[u8]>::to_vec) else {
-            fs.record_trace(
-              crate::trace::Op::Getattr,
-              ino.0,
-              pid,
-              start.elapsed(),
-              crate::trace::Outcome::Err(libc::ESTALE as i32),
-              false,
-              true,
-            );
             return reply.error(Errno::ESTALE);
           };
           let git = Arc::clone(&fs.git);
@@ -2521,91 +2384,25 @@ impl Filesystem for GfsFilesystem {
                 table.get(record.ino).cloned()
               };
               match refreshed {
-                Some(record) => {
-                  fs.record_trace(
-                    crate::trace::Op::Getattr,
-                    ino.0,
-                    pid,
-                    start.elapsed(),
-                    crate::trace::Outcome::Ok,
-                    false,
-                    true,
-                  );
-                  reply.attr(&fs.config.git_ttl, &fs.attr(&record));
-                }
-                None => {
-                  fs.record_trace(
-                    crate::trace::Op::Getattr,
-                    ino.0,
-                    pid,
-                    start.elapsed(),
-                    crate::trace::Outcome::Err(libc::ESTALE as i32),
-                    false,
-                    true,
-                  );
-                  reply.error(Errno::ESTALE);
-                }
+                Some(record) => reply.attr(&fs.config.git_ttl, &fs.attr(&record)),
+                None => reply.error(Errno::ESTALE),
               }
             }
-            Ok(Err(e)) => {
-              let errno = errno_io(&e);
-              let errno_code = Gfs::errno_to_i32(errno);
-              fs.record_trace(
-                crate::trace::Op::Getattr,
-                ino.0,
-                pid,
-                start.elapsed(),
-                crate::trace::Outcome::Err(errno_code),
-                false,
-                true,
-              );
-              reply.error(errno);
-            }
-            Err(_) => {
-              fs.record_trace(
-                crate::trace::Op::Getattr,
-                ino.0,
-                pid,
-                start.elapsed(),
-                crate::trace::Outcome::Err(libc::EIO as i32),
-                false,
-                true,
-              );
-              reply.error(Errno::EIO);
-            }
+            Ok(Err(e)) => reply.error(errno_io(&e)),
+            Err(_) => reply.error(Errno::EIO),
           }
         });
       }
-      Some(record) => {
-        self.fs.record_trace(
-          crate::trace::Op::Getattr,
-          ino.0,
-          pid,
-          start.elapsed(),
-          crate::trace::Outcome::Ok,
-          false,
-          false,
-        );
-        reply.attr(&self.fs.config.ttl, &self.fs.attr(&record));
-      }
-      None => {
-        self.fs.record_trace(
-          crate::trace::Op::Getattr,
-          ino.0,
-          pid,
-          start.elapsed(),
-          crate::trace::Outcome::Err(libc::ESTALE as i32),
-          false,
-          false,
-        );
-        reply.error(Errno::ESTALE);
-      }
+      Some(record) => reply.attr(&self.fs.config.ttl, &self.fs.attr(&record)),
+      None => reply.error(Errno::ESTALE),
     }
   }
 
-  fn readlink(&self, _req: &Request, ino: INodeNo, reply: fuser::ReplyData) {
+  fn readlink(&self, req: &Request, ino: INodeNo, reply: fuser::ReplyData) {
+    let span = self.span(Op::Readlink, req, ino);
     let fs = Arc::clone(&self.fs);
     self.spawn(async move {
+      let _span = span;
       let Some(record) = fs.record(ino.0) else {
         return reply.error(Errno::ESTALE);
       };
@@ -2665,6 +2462,7 @@ impl Filesystem for GfsFilesystem {
   }
 
   fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: fuser::ReplyOpen) {
+    let span = self.span(Op::Open, req, ino);
     if self.fs.config.zero_message_open {
       // The kernel records that this filesystem has no `open` and never sends
       // another (nor a `release`); see `FsConfig::zero_message_open`.
@@ -2673,19 +2471,9 @@ impl Filesystem for GfsFilesystem {
     let fs = Arc::clone(&self.fs);
     let writable = flags.acc_mode() != OpenAccMode::O_RDONLY;
     let truncating = flags.0 & libc::O_TRUNC != 0;
-    let pid = req.pid();
-    let start = std::time::Instant::now();
     self.spawn(async move {
+      let _span = span;
       let Some(record) = fs.record(ino.0) else {
-        fs.record_trace(
-          crate::trace::Op::Open,
-          ino.0,
-          pid,
-          start.elapsed(),
-          crate::trace::Outcome::Err(libc::ESTALE as i32),
-          false,
-          false,
-        );
         return reply.error(Errno::ESTALE);
       };
       if writable && record.node.is_odb() {
@@ -2792,30 +2580,19 @@ impl Filesystem for GfsFilesystem {
         .expect("file handles")
         .insert(handle, Arc::clone(&state));
       fs.bump(|s| s.opens += 1);
-      fs.record_trace(
-        crate::trace::Op::Open,
-        ino.0,
-        pid,
-        start.elapsed(),
-        crate::trace::Outcome::Ok,
-        false,
-        false,
-      );
       match &*state {
         FileState::Kernel { backing, .. } => {
           fs.bump(|s| s.passthrough_opens += 1);
           reply.opened_passthrough(FileHandle(handle), flags, &backing.id)
         }
-        _ => {
-          reply.opened(FileHandle(handle), flags);
-        }
+        _ => reply.opened(FileHandle(handle), flags),
       }
     });
   }
 
   fn create(
     &self,
-    _req: &Request,
+    req: &Request,
     parent: INodeNo,
     name: &OsStr,
     mode: u32,
@@ -2823,9 +2600,11 @@ impl Filesystem for GfsFilesystem {
     flags: i32,
     reply: fuser::ReplyCreate,
   ) {
+    let span = self.span(Op::Create, req, parent);
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     self.spawn(async move {
+      let _span = span;
       let Some(parent) = fs.record(parent.0) else {
         return reply.error(Errno::ESTALE);
       };
@@ -2974,7 +2753,7 @@ impl Filesystem for GfsFilesystem {
 
   fn read(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     fh: FileHandle,
     offset: u64,
@@ -2983,15 +2762,20 @@ impl Filesystem for GfsFilesystem {
     _lock_owner: Option<fuser::LockOwner>,
     reply: fuser::ReplyData,
   ) {
+    let span = self.span(Op::Read, req, ino);
     let fs = Arc::clone(&self.fs);
     let state = fs.files.lock().expect("file handles").get(&fh.0).cloned();
     let Some(state) = state else {
       if fs.config.zero_message_open && fh.0 == 0 {
-        return self.spawn(async move { fs.read_unopened(ino.0, offset, size, reply).await });
+        return self.spawn(async move {
+          let _span = span;
+          fs.read_unopened(ino.0, offset, size, reply).await
+        });
       }
       return reply.error(Errno::EBADF);
     };
     self.spawn(async move {
+      let _span = span;
       let file = match &*state {
         FileState::Odb { path } => {
           // The projection read: absent blocks are fetched, resident ones
@@ -3069,7 +2853,7 @@ impl Filesystem for GfsFilesystem {
 
   fn write(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     fh: FileHandle,
     offset: u64,
@@ -3079,17 +2863,22 @@ impl Filesystem for GfsFilesystem {
     _lock_owner: Option<fuser::LockOwner>,
     reply: fuser::ReplyWrite,
   ) {
+    let span = self.span(Op::Write, req, ino);
     let fs = Arc::clone(&self.fs);
     let state = fs.files.lock().expect("file handles").get(&fh.0).cloned();
     let Some(state) = state else {
       if fs.config.zero_message_open && fh.0 == 0 {
         let data = data.to_vec();
-        return self.spawn(async move { fs.write_unopened(ino.0, offset, &data, reply).await });
+        return self.spawn(async move {
+          let _span = span;
+          fs.write_unopened(ino.0, offset, &data, reply).await
+        });
       }
       return reply.error(Errno::EBADF);
     };
     let data = data.to_vec();
     self.spawn(async move {
+      let _span = span;
       // The passthrough write: straight to the real file. No overlay row, no
       // journal — `.git` is Git's own state and the disk is its journal.
       if let FileState::Git { file, writable } = &*state {
@@ -3168,7 +2957,7 @@ impl Filesystem for GfsFilesystem {
 
   fn release(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     fh: FileHandle,
     _flags: OpenFlags,
@@ -3176,6 +2965,7 @@ impl Filesystem for GfsFilesystem {
     _flush: bool,
     reply: fuser::ReplyEmpty,
   ) {
+    let span = self.span(Op::Release, req, ino);
     let state = self.fs.files.lock().expect("file handles").remove(&fh.0);
     let fs = Arc::clone(&self.fs);
     if let Some(state) = state {
@@ -3196,6 +2986,7 @@ impl Filesystem for GfsFilesystem {
             // The kernel wrote behind the daemon; read back what it left
             // before the descriptor is gone.
             self.spawn(async move {
+              let _span = span;
               if let FileState::Kernel {
                 backing,
                 writer: Some(writer),
@@ -3230,6 +3021,7 @@ impl Filesystem for GfsFilesystem {
         } => {
           let content_id = *content_id;
           self.spawn(async move {
+            let _span = span;
             let overlay = fs.overlay();
             let settled = fs
               .mutation({
@@ -3262,12 +3054,13 @@ impl Filesystem for GfsFilesystem {
 
   fn flush(
     &self,
-    _req: &Request,
-    _ino: INodeNo,
+    req: &Request,
+    ino: INodeNo,
     _fh: FileHandle,
     _lock_owner: fuser::LockOwner,
     reply: fuser::ReplyEmpty,
   ) {
+    let _span = self.span(Op::Flush, req, ino);
     // Nothing is buffered above the host filesystem: a write reaches the content
     // file inside the callback that carried it, so there is nothing to flush.
     // Durability is `fsync`'s job, below. `ENOSYS` rather than success: the
@@ -3279,15 +3072,17 @@ impl Filesystem for GfsFilesystem {
 
   fn fsync(
     &self,
-    _req: &Request,
+    req: &Request,
     _ino: INodeNo,
     fh: FileHandle,
     _datasync: bool,
     reply: fuser::ReplyEmpty,
   ) {
+    let span = self.span(Op::Fsync, req, _ino);
     let fs = Arc::clone(&self.fs);
     let state = fs.files.lock().expect("file handles").get(&fh.0).cloned();
     self.spawn(async move {
+      let _span = span;
       // A passthrough descriptor syncs the real file and nothing else: Git's
       // durability protocol (lockfile, fsync, rename) is talking to its own
       // directory, and the overlay journal has no part in it.
@@ -3339,14 +3134,16 @@ impl Filesystem for GfsFilesystem {
 
   fn fsyncdir(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     _fh: FileHandle,
     _datasync: bool,
     reply: fuser::ReplyEmpty,
   ) {
+    let span = self.span(Op::Fsyncdir, req, ino);
     let fs = Arc::clone(&self.fs);
     self.spawn(async move {
+      let _span = span;
       // Routed by subtree, and this routing is load-bearing rather than tidy:
       // SQLite fsyncs the journal's own *directory* by its canonicalized
       // on-disk path — which resolves through this very mount — on some
@@ -3384,13 +3181,14 @@ impl Filesystem for GfsFilesystem {
 
   fn lseek(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     _fh: FileHandle,
     offset: i64,
     whence: i32,
     reply: fuser::ReplyLseek,
   ) {
+    let _span = self.span(Op::Lseek, req, ino);
     // Only `SEEK_DATA` and `SEEK_HOLE` reach a filesystem; ordinary seeks are the
     // kernel's business. Neither a Git blob nor an overlay file is sparse, so the
     // whole file is data and the only hole is at the end.
@@ -3408,7 +3206,8 @@ impl Filesystem for GfsFilesystem {
     }
   }
 
-  fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: fuser::ReplyOpen) {
+  fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: fuser::ReplyOpen) {
+    let _span = self.span(Op::Opendir, req, ino);
     if self.fs.config.zero_message_open {
       // The kernel records that this filesystem has no `opendir` and never sends
       // another (nor a `releasedir`); readdir arrives with fh=0. See the init()
@@ -3516,12 +3315,13 @@ impl Filesystem for GfsFilesystem {
 
   fn readdir(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     fh: FileHandle,
     offset: u64,
     mut reply: fuser::ReplyDirectory,
   ) {
+    let span = self.span(Op::Readdir, req, ino);
     let fs = Arc::clone(&self.fs);
     let state = if fs.config.zero_message_open && fh.0 == 0 {
       // Under zero-message opendir, the kernel never sent opendir, so build
@@ -3592,6 +3392,7 @@ impl Filesystem for GfsFilesystem {
       state
     };
     self.spawn(async move {
+      let _span = span;
       let mut state = state.lock().await;
       let mut index = offset;
       loop {
@@ -3648,12 +3449,13 @@ impl Filesystem for GfsFilesystem {
 
   fn readdirplus(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     fh: FileHandle,
     offset: u64,
     mut reply: fuser::ReplyDirectoryPlus,
   ) {
+    let span = self.span(Op::Readdirplus, req, ino);
     let fs = Arc::clone(&self.fs);
     let state = fs.dirs.lock().expect("dir handles").get(&fh.0).cloned();
     let Some(state) = state else {
@@ -3663,6 +3465,7 @@ impl Filesystem for GfsFilesystem {
       return reply.error(Errno::ESTALE);
     };
     self.spawn(async move {
+      let _span = span;
       let mut state = state.lock().await;
       let self_attr = fs.attr(&self_record);
       let mut index = offset;
@@ -3742,12 +3545,13 @@ impl Filesystem for GfsFilesystem {
 
   fn releasedir(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     fh: FileHandle,
     _flags: OpenFlags,
     reply: fuser::ReplyEmpty,
   ) {
+    let _span = self.span(Op::Releasedir, req, ino);
     if self.fs.config.zero_message_open && fh.0 == 0 {
       // Under zero-message opendir, the kernel never sent opendir and will
       // not send releasedir, so this is unreachable. Returning ok() anyway
@@ -3759,7 +3563,8 @@ impl Filesystem for GfsFilesystem {
     reply.ok();
   }
 
-  fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: fuser::ReplyEmpty) {
+  fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: fuser::ReplyEmpty) {
+    let _span = self.span(Op::Access, req, ino);
     let Some(record) = self.fs.record(ino.0) else {
       return reply.error(Errno::ESTALE);
     };
@@ -3779,7 +3584,8 @@ impl Filesystem for GfsFilesystem {
     reply.ok();
   }
 
-  fn statfs(&self, _req: &Request, _ino: INodeNo, reply: fuser::ReplyStatfs) {
+  fn statfs(&self, req: &Request, ino: INodeNo, reply: fuser::ReplyStatfs) {
+    let _span = self.span(Op::Statfs, req, ino);
     // The overlay quota, not the host filesystem (DESIGN.md section 8.2, PLAN.md
     // M2.2). Reporting the host's free space would tell a build it has hundreds
     // of gigabytes when its real budget is the per-job quota, and the failure
@@ -3813,7 +3619,7 @@ impl Filesystem for GfsFilesystem {
   #[allow(clippy::too_many_arguments)]
   fn setattr(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     mode: Option<u32>,
     uid: Option<u32>,
@@ -3841,8 +3647,10 @@ impl Filesystem for GfsFilesystem {
     _flags: Option<fuser::BsdFileFlags>,
     reply: fuser::ReplyAttr,
   ) {
+    let span = self.span(Op::Setattr, req, ino);
     let fs = Arc::clone(&self.fs);
     self.spawn(async move {
+      let _span = span;
       let Some(record) = fs.record(ino.0) else {
         return reply.error(Errno::ESTALE);
       };
@@ -3985,16 +3793,18 @@ impl Filesystem for GfsFilesystem {
 
   fn mkdir(
     &self,
-    _req: &Request,
+    req: &Request,
     parent: INodeNo,
     name: &OsStr,
     _mode: u32,
     _umask: u32,
     reply: fuser::ReplyEntry,
   ) {
+    let span = self.span(Op::Mkdir, req, parent);
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     self.spawn(async move {
+      let _span = span;
       let Some(parent) = fs.record(parent.0) else {
         return reply.error(Errno::ESTALE);
       };
@@ -4051,16 +3861,18 @@ impl Filesystem for GfsFilesystem {
 
   fn symlink(
     &self,
-    _req: &Request,
+    req: &Request,
     parent: INodeNo,
     name: &OsStr,
     link: &std::path::Path,
     reply: fuser::ReplyEntry,
   ) {
+    let span = self.span(Op::Symlink, req, parent);
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     let target = link.as_os_str().as_bytes().to_vec();
     self.spawn(async move {
+      let _span = span;
       let Some(parent) = fs.record(parent.0) else {
         return reply.error(Errno::ESTALE);
       };
@@ -4114,10 +3926,12 @@ impl Filesystem for GfsFilesystem {
     });
   }
 
-  fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
+  fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
+    let span = self.span(Op::Unlink, req, parent);
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     self.spawn(async move {
+      let _span = span;
       match fs.remove_child(parent.0, &name, false).await {
         Ok(()) => reply.ok(),
         Err(e) => reply.error(e),
@@ -4125,10 +3939,12 @@ impl Filesystem for GfsFilesystem {
     });
   }
 
-  fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
+  fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
+    let span = self.span(Op::Rmdir, req, parent);
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     self.spawn(async move {
+      let _span = span;
       match fs.remove_child(parent.0, &name, true).await {
         Ok(()) => reply.ok(),
         Err(e) => reply.error(e),
@@ -4138,7 +3954,7 @@ impl Filesystem for GfsFilesystem {
 
   fn rename(
     &self,
-    _req: &Request,
+    req: &Request,
     parent: INodeNo,
     name: &OsStr,
     newparent: INodeNo,
@@ -4146,10 +3962,12 @@ impl Filesystem for GfsFilesystem {
     flags: fuser::RenameFlags,
     reply: fuser::ReplyEmpty,
   ) {
+    let span = self.span(Op::Rename, req, parent);
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     let newname = newname.as_bytes().to_vec();
     self.spawn(async move {
+      let _span = span;
       match fs
         .rename_child(parent.0, &name, newparent.0, &newname, flags)
         .await
@@ -4162,12 +3980,13 @@ impl Filesystem for GfsFilesystem {
 
   fn link(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     newparent: INodeNo,
     newname: &OsStr,
     reply: fuser::ReplyEntry,
   ) {
+    let span = self.span(Op::Link, req, ino);
     // Inside `.git`, hard links are real: `git clone --local` and pack
     // plumbing use them, and the passthrough forwards to a filesystem that
     // has them. Everywhere else `EPERM` stands — not `EROFS` — because
@@ -4176,6 +3995,7 @@ impl Filesystem for GfsFilesystem {
     let fs = Arc::clone(&self.fs);
     let newname = newname.as_bytes().to_vec();
     self.spawn(async move {
+      let _span = span;
       let (Some(source), Some(parent)) = (fs.record(ino.0), fs.record(newparent.0)) else {
         return reply.error(Errno::ESTALE);
       };
@@ -4210,14 +4030,15 @@ impl Filesystem for GfsFilesystem {
 
   fn mknod(
     &self,
-    _req: &Request,
-    _parent: INodeNo,
+    req: &Request,
+    parent: INodeNo,
     _name: &OsStr,
     mode: u32,
     _umask: u32,
     _rdev: u32,
     reply: fuser::ReplyEntry,
   ) {
+    let _span = self.span(Op::Mknod, req, parent);
     // Device nodes, FIFOs, and sockets are documented unsupported (DESIGN.md
     // section 8.2): none of them can be exported as a Git tree entry. A plain
     // file through `mknod` rather than `create` is rare but legal, and it is the
@@ -4229,7 +4050,7 @@ impl Filesystem for GfsFilesystem {
 
   fn fallocate(
     &self,
-    _req: &Request,
+    req: &Request,
     ino: INodeNo,
     _fh: FileHandle,
     offset: u64,
@@ -4237,6 +4058,7 @@ impl Filesystem for GfsFilesystem {
     mode: i32,
     reply: fuser::ReplyEmpty,
   ) {
+    let span = self.span(Op::Fallocate, req, ino);
     // Only plain allocation. `FALLOC_FL_PUNCH_HOLE` and friends would need sparse
     // overlay files, which have no Git representation, so they are refused rather
     // than silently written as zeroes.
@@ -4245,6 +4067,7 @@ impl Filesystem for GfsFilesystem {
     }
     let fs = Arc::clone(&self.fs);
     self.spawn(async move {
+      let _span = span;
       let Some(record) = fs.record(ino.0) else {
         return reply.error(Errno::ESTALE);
       };
@@ -4295,36 +4118,40 @@ impl Filesystem for GfsFilesystem {
 
   fn setxattr(
     &self,
-    _req: &Request,
-    _ino: INodeNo,
+    req: &Request,
+    ino: INodeNo,
     _name: &OsStr,
     _value: &[u8],
     _flags: i32,
     _position: u32,
     reply: fuser::ReplyEmpty,
   ) {
+    let _span = self.span(Op::Setxattr, req, ino);
     reply.error(Errno::ENOTSUP);
   }
 
-  fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: fuser::ReplyEmpty) {
+  fn removexattr(&self, req: &Request, ino: INodeNo, _name: &OsStr, reply: fuser::ReplyEmpty) {
+    let _span = self.span(Op::Removexattr, req, ino);
     reply.error(Errno::ENOTSUP);
   }
 
   fn getxattr(
     &self,
-    _req: &Request,
-    _ino: INodeNo,
+    req: &Request,
+    ino: INodeNo,
     _name: &OsStr,
     _size: u32,
     reply: fuser::ReplyXattr,
   ) {
+    let _span = self.span(Op::Getxattr, req, ino);
     // Documented unsupported in the MVP (DESIGN.md section 8.2). `ENOTSUP` rather
     // than `ENOSYS` so tools that probe for xattrs -- `cp -a`, `tar`, `rsync` --
     // treat it as "this filesystem has none" and continue.
     reply.error(Errno::ENOTSUP);
   }
 
-  fn listxattr(&self, _req: &Request, _ino: INodeNo, _size: u32, reply: fuser::ReplyXattr) {
+  fn listxattr(&self, req: &Request, ino: INodeNo, _size: u32, reply: fuser::ReplyXattr) {
+    let _span = self.span(Op::Listxattr, req, ino);
     reply.error(Errno::ENOTSUP);
   }
 }

@@ -48,7 +48,7 @@ async fn criterion_1_cold_mount_meets_the_startup_and_download_target() {
   let w = workspace.clone();
   let root_entries = on_fs(move || std::fs::read_dir(&w).unwrap().count()).await;
   let elapsed = started.elapsed();
-  let report = daemon.inspect(false);
+  let report = daemon.inspect();
 
   println!(
     "cold mount to a usable root: {:?}, {} blob bytes, {} root entries",
@@ -290,7 +290,7 @@ async fn criterion_6_daemon_failure_does_not_corrupt_the_shared_cache() {
 
   let workspace = tmp.path().join("ws");
   let again = on_fs(move || std::fs::read(workspace.join("README.md")).unwrap()).await;
-  let report = daemon.inspect(false);
+  let report = daemon.inspect();
 
   println!(
     "after an unclean daemon exit: {adopted} bytes adopted, {} re-fetched, {} cache hits",

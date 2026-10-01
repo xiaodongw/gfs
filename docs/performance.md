@@ -138,9 +138,9 @@ alone. The recipe that found every result in
   `benchmark-levers.sh` is exactly this);
 - the daemon's CPU per thread from `/proc/<pid>/task/*/schedstat` before and
   after, which separates "the daemon worked" from "the daemon waited";
-- the kernel's request stream: start `gfs-fuse` by hand with
-  `RUST_LOG=info,fuser=debug` and count request kinds between two marks —
-  the CLI-spawned daemon's log does not carry it;
+- the kernel's request stream: `gfs inspect --trace` before and after
+  (below); for the arguments of each request, start `gfs-fuse` by hand with
+  `RUST_LOG=info,fuser=debug`;
 - for a before/after of one change, build the previous commit in a
   worktree with its own `CARGO_TARGET_DIR` and run the same loop against
   both `gfs`/`gfs-fuse` pairs back to back, on the same clone, minutes
@@ -159,24 +159,21 @@ and kill them before a run.
 
 ## Per-operation tracing
 
-The daemon maintains an always-on trace ring of recent FUSE requests, with
-per-process operation counts and special metrics (negative lookups, .git
-operations). View with `gfs inspect --trace`:
+Every daemon keeps a trace of what the kernel asked: requests per operation
+with their mean daemon time, the same per process (the kernel's thread ids
+mapped to processes), and a ring of the last 16 384 requests with inode,
+pid, latency and whether a lookup was negative or in `.git`. It is always on
+and costs ~0.4 µs per request (measured on universe, 2026-10-01).
 
 ```sh
-gfs inspect --trace --json | python3 -c "
-import json, sys
-data = json.load(sys.stdin)
-print('Recent requests:', len(data['trace']))
-print('Top processes:', data['trace_process_stats'][:5])
-"
+gfs inspect --workspace <ws> --trace          # tables
+gfs inspect --workspace <ws> --trace --json   # {"mount": …, "trace": …}
 ```
 
-Each entry records opcode, inode, pid, microsecond latency, and outcome
-(success, negative, or errno). The per-process counters gate Phases 3 and 6a:
-if a real workload shows zero negative lookups or .git operations, those
-phases' TTL changes are unneeded. The measurements cost <1 µs per request on
-the hot path and stay always-on.
+Counts are cumulative since the mount; take one snapshot before and one
+after the command being measured and subtract the per-op table. The
+per-process rows are a better delta for one command, since each run is a
+new pid. `release` and `forget` carry no caller and are filed under pid 0.
 
 ## The numbers on 2026-09-03
 

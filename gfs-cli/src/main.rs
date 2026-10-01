@@ -243,6 +243,8 @@ enum Command {
     state_dir: Option<PathBuf>,
     #[arg(long)]
     json: bool,
+    /// Add what the kernel has been asking: requests by operation and by
+    /// process, and the most recent ones.
     #[arg(long)]
     trace: bool,
   },
@@ -619,7 +621,7 @@ fn inspect_here(workspace: &Option<PathBuf>) -> Result<gfs_mount::control::Mount
     "no --repo was given and this is not a GFS workspace, so there is nothing to \
      infer it from",
   )?;
-  match call(&state_dir, &Request::Inspect { trace: false })? {
+  match call(&state_dir, &Request::Inspect)? {
     Response::Inspect(report) => Ok(*report),
     _ => bail!("the daemon answered an inspect request with something else"),
   }
@@ -1047,6 +1049,55 @@ fn print_report(report: &gfs_mount::control::MountReport) {
   );
 }
 
+/// `gfs inspect --trace`: what the kernel has asked since the mount, by
+/// operation and by process, then the most recent requests.
+fn print_trace(trace: &gfs_mount::trace::TraceReport) {
+  println!();
+  println!("{:<12} {:>10} {:>10}", "op", "requests", "µs each");
+  for op in &trace.ops {
+    println!(
+      "{:<12} {:>10} {:>10.1}",
+      op.op,
+      op.count,
+      op.micros as f64 / op.count as f64
+    );
+  }
+  println!();
+  println!(
+    "{:>8} {:<16} {:>10} {:>9} {:>7}  busiest ops",
+    "pid", "process", "requests", "negative", ".git"
+  );
+  for p in &trace.processes {
+    let mut ops = p.ops.clone();
+    ops.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    let ops: Vec<String> = ops.iter().take(4).map(|(op, n)| format!("{op} {n}")).collect();
+    println!(
+      "{:>8} {:<16} {:>10} {:>9} {:>7}  {}",
+      p.pid,
+      p.comm,
+      p.total,
+      p.negative_lookups,
+      p.git,
+      ops.join(", ")
+    );
+  }
+  println!();
+  println!("recent requests, newest first (--json has all {}):", trace.recent.len());
+  for e in trace.recent.iter().take(20) {
+    let mut flags = String::new();
+    if e.negative {
+      flags.push_str(" negative");
+    }
+    if e.git {
+      flags.push_str(" .git");
+    }
+    println!(
+      "  {:>10} {:<12} ino {:<10} pid {:<8} {:>6} µs{flags}",
+      e.seq, e.op, e.ino, e.pid, e.micros
+    );
+  }
+}
+
 /// One `gfs ls` line. The path column is **root-relative** in every position,
 /// and escaped, because a Git path is bytes and need not be UTF-8.
 fn print_ls_entry(mode: u32, size: u64, oid: &str, path: &[u8]) {
@@ -1470,13 +1521,30 @@ async fn main() -> Result<()> {
       trace,
     } => {
       let (_workspace, state_dir) = locate(workspace, state_dir)?;
-      let Response::Inspect(report) = call(&state_dir, &Request::Inspect { trace: *trace })? else {
+      let Response::Inspect(report) = call(&state_dir, &Request::Inspect)? else {
         bail!("the daemon answered an inspect request with something else");
       };
+      let trace = if *trace {
+        let Response::Trace(trace) = call(&state_dir, &Request::Trace)? else {
+          bail!("the daemon answered a trace request with something else");
+        };
+        Some(trace)
+      } else {
+        None
+      };
       if *json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        match &trace {
+          Some(trace) => println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "mount": report, "trace": trace }))?
+          ),
+          None => println!("{}", serde_json::to_string_pretty(&report)?),
+        }
       } else {
         print_report(&report);
+        if let Some(trace) = &trace {
+          print_trace(trace);
+        }
       }
     }
 
@@ -1690,7 +1758,7 @@ async fn main() -> Result<()> {
       let (_workspace, state_dir) = locate(workspace, state_dir)?;
       // The repository this view is on, read from the daemon rather than asked
       // for: a caller standing in a workspace should not have to name it again.
-      let Response::Inspect(report) = call(&state_dir, &Request::Inspect { trace: false })? else {
+      let Response::Inspect(report) = call(&state_dir, &Request::Inspect)? else {
         bail!("the daemon answered an inspect request with something else");
       };
 
@@ -1815,7 +1883,7 @@ async fn main() -> Result<()> {
       state_dir,
     } => {
       let (_workspace, state_dir) = locate(workspace, state_dir)?;
-      let Response::Inspect(report) = call(&state_dir, &Request::Inspect { trace: false })? else {
+      let Response::Inspect(report) = call(&state_dir, &Request::Inspect)? else {
         bail!("the daemon answered an inspect request with something else");
       };
       let Response::CommitPlan(plan) = call(&state_dir, &Request::CommitPlan)? else {
@@ -1876,7 +1944,7 @@ async fn main() -> Result<()> {
       state_dir,
     } => {
       let (_workspace, state_dir) = locate(workspace, state_dir)?;
-      let Response::Inspect(report) = call(&state_dir, &Request::Inspect { trace: false })? else {
+      let Response::Inspect(report) = call(&state_dir, &Request::Inspect)? else {
         bail!("the daemon answered an inspect request with something else");
       };
       // The daemon knows which work branch this view is on; requiring the caller

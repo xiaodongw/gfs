@@ -38,18 +38,40 @@ relevant suites after each, and record numbers in this file.
   (never done; listed as open in the switch plan). Its breakdown decides
   Phases 1 and 6a.
 
-**Status 2026-10-01 (reworked Phase 0):** Instrumentation redesigned and landed.
-- **Op enum**: Copy type covering all 33 FUSE operations, with `as_str()` for output.
-- **Ring buffer**: Fixed-capacity (10k default), preallocated slots with Copy entries (op, ino, pid, latency_us, outcome, timestamp). One short critical section at most; no allocation per request.
-- **Counters**: Global per-op count + per-pid table bounded to 256 pids with LRU eviction. Per-operation counts plus negative lookups and .git-subtree lookups/getattrs. Comm resolved once from /proc, cached with the entry.
-- **Record point**: One choke point per handler result, not scattered per-branch. Outcome enum (Ok, Negative, Err(i32)) replaces nine boolean parameters.
-- **Output**: `gfs inspect --trace` shows recent ring entries and top-N process stats; plain `gfs inspect` unchanged.
-- **Measurements**:
-  - **Overhead** (on universe, warm mount, 2000 iterations): open+close 46.76 → 47.52 µs (0.76 µs/op, 1.6% overhead); stat 1.04 → 1.04 µs (0.00 µs/op). Well under 2 µs threshold; tracing stays always-on.
-  - **Warm git status** (one run after a full walk): 5.92 s total. Breakdown from GIT_TRACE2_PERF: index read 0.30 s (173 ms on cache tree + 127 ms on read), fsmonitor hook 0.024 s, refresh 0.083 s, 0 lstat failures via fuse. Subsequent runs show index cached.
-  - **Request counts** (one warm `git status`): git process 14409 total (4438 negative lookups, 42 git_lookups, 19 git_getattrs); python benchmark 10100 (open+close loop), ls 665. Ring holds 10k most recent; process stats top-10 processes shown.
-- **Tests**: All pass except known flaky: mutations::a_recreated_directory_does_not_show_the_base_children_it_replaced.
-- **Code style**: Matches surrounding; doc comments explain why, with numbers. Unit tests removed; one smoke test per spec (not per-internal) in existing CLI/mount test suite.
+**Status 2026-10-01: landed.** `crates/gfs-mount/src/trace.rs`: every FUSE
+handler opens a span on entry that records when dropped (at the end of the
+handler or of the future it spawned), into a fixed 16 384-slot ring and
+per-op atomics, plus a per-process table (256 processes; the kernel reports
+thread ids, mapped to their process once from `/proc/<tid>/status`).
+`gfs inspect --trace` (a separate `Trace` control request) prints both.
+Measured on universe, this box (kernel 5.4, 32 cores), local mode:
+- Overhead, 2 000-iteration loops on a base file, median of 5, two
+  back-to-back rounds against `fcebd5d`: `open`+`close` 14.6 → 15.3–15.7 µs
+  (two requests, so ~0.4 µs each); `stat` 1.03 µs both (kernel-cached).
+  Always on.
+- Warm `git status`: 2.03 s (3 runs, 2.03–2.05). `GIT_TRACE2_PERF`:
+  **`read_directory` 1.51 s** — 404 255 directories visited from the
+  untracked cache, `opendir: 0`, so it is Git's own CPU walking the cache,
+  not FUSE; index read 0.31 s (1 390 363 entries, v2); refresh 0.08 s
+  (0 lstat); fsmonitor hook 0.016 s.
+- Requests per warm `git status` (~8 800): 4 252 negative lookups (`.gitattributes`
+  probed in every directory that holds a `.gitignore` and its ancestors),
+  2 592 `open` + 1 923 `read` + 2 592 `release` (every one of universe's 2 483
+  `.gitignore` files, re-read each run to validate the untracked cache),
+  ~50 `.git` requests. The negatives repeat on every run only because the
+  negative TTL is 1 s.
+- `rg -F TODO agentbricks/` (4 416 files): first 119 788 requests (100 133
+  `read`), second 8 821 (3 816 `open`/`release` pairs, 591 `opendir`/
+  `releasedir`). `find agentbricks -type f`: 1 223 requests, all but 13
+  `opendir`/`releasedir` pairs.
+- `release`/`forget` arrive with pid 0 (the kernel sends them without a
+  caller), so they are not attributed to a process.
+
+What this decides: Phase 3 is justified (4 252 repeated negatives per status,
+~0.06–0.2 s at 15–50 µs each). Phase 2 removes the `.gitignore` and `rg`
+opens. The warm status is dominated by Git walking 404k untracked-cache
+directories, which neither FUSE lever touches; only a smaller index or cache
+(Phase 6a) does. Phase 1's index format addresses the 0.31 s index read.
 
 **Phase 1 — Scalar's Git-side settings (stock Git, cheap).**
 - Try `feature.manyFiles`' pieces on the seeded workspace: `index.version = 4`

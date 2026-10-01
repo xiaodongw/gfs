@@ -272,7 +272,7 @@ impl MountHost {
       },
       lease_policy: self.config.lease_policy,
     };
-    Ok(self.mount(spec).await?.inspect(false))
+    Ok(self.mount(spec).await?.inspect())
   }
 
   /// Create a mount from a fully-formed spec.
