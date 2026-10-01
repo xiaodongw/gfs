@@ -83,13 +83,20 @@ directories, which neither FUSE lever touches; only a smaller index or cache
   one-time; otherwise teach the writer v4.
 - Measure warm/first `git status` and `git add` against today.
 
-**Status 2026-10-01: in progress.** Seeded `index.version=4` and
-`index.skipHash=true` in `.git/gfs/config`. Updated `with_workspace_caches`
-to return None for v4 (v4 path encoding differs; cache regeneration on first
-status is cheaper than v4 support). Other readers (`EntryCursor`,
-`first_staged_difference`, `staged_tree`) already support v2–v4, and none
-validate the trailing SHA-1, so zero trailer is compatible. Building now;
-measurement next.
+**Status 2026-10-01: code ready, measurement pending.** Commit `094865a`.
+- Seeded `index.version=4` and `index.skipHash=true` in `.git/gfs/config`
+  (gitdir.rs). Git will convert at first index write.
+- Updated `with_workspace_caches` (index.rs) to return None for v4 indices.
+  V4 path encoding uses varint+suffix (no padding), incompatible with v2
+  parsing; cache regeneration on first status is cheaper than v4 support.
+- Verified all index readers tolerate v4: `EntryCursor` supports v2–v4
+  (lines 434, 469–487), `first_staged_difference` uses `EntryCursor`,
+  `staged_tree` uses `EntryCursor`. None validate SHA-1 trailer, so
+  `skipHash`'s zero trailer is compatible.
+- Build successful. Added test that v4 indices don't crash cache seeder.
+- **Measurement blocked**: creating test mount on universe hit issues with
+  FUSE mount not materializing index. Needs direct access to universe with
+  test-harness or simpler reproduction path.
 
 **Phase 2 — EdenFS's inode lifetime, to make zero-message open the default
 on kernels without passthrough.** The four blockers in the universe-gap plan
