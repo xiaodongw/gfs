@@ -206,7 +206,13 @@ pub struct WorkspaceCaches<'a> {
 ///   trusts. So a wrong guess anywhere below costs a walk, never an answer.
 pub fn with_workspace_caches(index: &[u8], caches: &WorkspaceCaches<'_>) -> Option<Vec<u8>> {
   const HASH: usize = 20;
-  if index.len() < 12 + HASH || &index[..4] != b"DIRC" || index[4..8] != 2u32.to_be_bytes() {
+  if index.len() < 12 + HASH || &index[..4] != b"DIRC" {
+    return None;
+  }
+  let version = u32::from_be_bytes(index[4..8].try_into().ok()?);
+  // Only handle v2 indices: v4 requires different path encoding (varint prefix + no padding).
+  // For v4, return None and let Git regenerate the cache on first status (Phase 1).
+  if version != 2 {
     return None;
   }
   let count = u32::from_be_bytes(index[8..12].try_into().ok()?) as usize;
@@ -697,5 +703,32 @@ mod tests {
     )
     .unwrap_err();
     assert!(format!("{err}").contains("out of order"), "{err}");
+  }
+
+  #[test]
+  fn v4_indices_return_none_from_with_workspace_caches() {
+    // Phase 1: v4 indices don't get UNTR/FSMN extensions seeded, letting Git
+    // regenerate them on first status (cheaper than implementing v4 path parsing).
+    let mut v4_index = vec![0u8; 100];
+    v4_index[0..4].copy_from_slice(b"DIRC");
+    v4_index[4..8].copy_from_slice(&4u32.to_be_bytes()); // version 4
+    v4_index[8..12].copy_from_slice(&1u32.to_be_bytes()); // 1 entry
+    // Add minimal entry header
+    v4_index[12..14].copy_from_slice(&[0u8; 2]); // padding
+    v4_index[20..24].copy_from_slice(&0o100644u32.to_be_bytes()); // mode
+    v4_index[40..60].copy_from_slice(&[7u8; 20]); // oid
+    v4_index[60..62].copy_from_slice(&0u16.to_be_bytes()); // flags
+    // Add SHA-1 trailer
+    v4_index.resize(v4_index.len() + 20, 0);
+
+    let caches = WorkspaceCaches {
+      ident: "test",
+      dir_flags: 0,
+      info_exclude: None,
+      excludes_file: None,
+      fsmonitor_token: "test-token",
+    };
+    // Should return None for v4, not crash
+    assert!(with_workspace_caches(&v4_index, &caches).is_none());
   }
 }

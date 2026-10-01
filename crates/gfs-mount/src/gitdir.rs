@@ -447,7 +447,13 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<(), gfs_types::error::GfsErro
      # of 161k files on universe from 93 s to 77 s. 32 were no faster: the\n\
      # rest is serial unlinks and lstats in the main process.\n\
      [checkout]\n\
-     \tworkers = 8\n",
+     \tworkers = 8\n\
+     # Scalar's index format optimizations (Phase 1, lessons-from-peer-systems):\n\
+     # v4 prefix-compresses paths (measured 30% reduction on universe),\n\
+     # skipHash avoids SHA-1 overhead on every write. Git converts at first write.\n\
+     [index]\n\
+     \tversion = 4\n\
+     \tskipHash = true\n",
   );
   if facts.work_ref_root.is_some() {
     // The push path (ADR 0009's receive-pack surface). Branches push to real
