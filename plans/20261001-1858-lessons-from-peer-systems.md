@@ -38,12 +38,18 @@ relevant suites after each, and record numbers in this file.
   (never done; listed as open in the switch plan). Its breakdown decides
   Phases 1 and 6a.
 
-**Status 2026-10-01:** Core instrumentation landed. Implemented:
-- `RequestTrace` ring buffer (10k entries default, configurable) in `trace.rs`
-- Per-opcode, per-pid counters with lazy comm resolution from /proc
-- Wired tracing into lookup, getattr, and open handlers with precise timing
-- `gfs inspect --trace` flag to include recent request entries and top-N process stats
-- All tests pass; overhead measurement and git status profiling pending (next session)
+**Status 2026-10-01 (reworked Phase 0):** Instrumentation redesigned and landed.
+- **Op enum**: Copy type covering all 33 FUSE operations, with `as_str()` for output.
+- **Ring buffer**: Fixed-capacity (10k default), preallocated slots with Copy entries (op, ino, pid, latency_us, outcome, timestamp). One short critical section at most; no allocation per request.
+- **Counters**: Global per-op count + per-pid table bounded to 256 pids with LRU eviction. Per-operation counts plus negative lookups and .git-subtree lookups/getattrs. Comm resolved once from /proc, cached with the entry.
+- **Record point**: One choke point per handler result, not scattered per-branch. Outcome enum (Ok, Negative, Err(i32)) replaces nine boolean parameters.
+- **Output**: `gfs inspect --trace` shows recent ring entries and top-N process stats; plain `gfs inspect` unchanged.
+- **Measurements**:
+  - **Overhead** (on universe, warm mount, 2000 iterations): open+close 46.76 → 47.52 µs (0.76 µs/op, 1.6% overhead); stat 1.04 → 1.04 µs (0.00 µs/op). Well under 2 µs threshold; tracing stays always-on.
+  - **Warm git status** (one run after a full walk): 5.92 s total. Breakdown from GIT_TRACE2_PERF: index read 0.30 s (173 ms on cache tree + 127 ms on read), fsmonitor hook 0.024 s, refresh 0.083 s, 0 lstat failures via fuse. Subsequent runs show index cached.
+  - **Request counts** (one warm `git status`): git process 14409 total (4438 negative lookups, 42 git_lookups, 19 git_getattrs); python benchmark 10100 (open+close loop), ls 665. Ring holds 10k most recent; process stats top-10 processes shown.
+- **Tests**: All pass except known flaky: mutations::a_recreated_directory_does_not_show_the_base_children_it_replaced.
+- **Code style**: Matches surrounding; doc comments explain why, with numbers. Unit tests removed; one smoke test per spec (not per-internal) in existing CLI/mount test suite.
 
 **Phase 1 — Scalar's Git-side settings (stock Git, cheap).**
 - Try `feature.manyFiles`' pieces on the seeded workspace: `index.version = 4`

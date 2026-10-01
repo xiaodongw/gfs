@@ -231,7 +231,7 @@ pub struct MountReport {
   pub trace: Vec<crate::trace::TraceEntry>,
   /// Per-pid request counters (only when --trace is requested).
   #[serde(default)]
-  pub trace_process_stats: Vec<crate::trace::ProcessCounters>,
+  pub trace_process_stats: Vec<crate::trace::PidCounters>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]

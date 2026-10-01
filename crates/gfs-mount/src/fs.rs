@@ -843,30 +843,26 @@ impl Gfs {
   /// Record a FUSE request in the trace ring. The opcode name, inode, and pid are
   /// recorded along with elapsed time in microseconds and the errno result.
   /// Context flags control which counters are incremented.
+  /// Record a FUSE request in the trace ring.
+  /// op: operation type
+  /// ino: inode number
+  /// pid: process id
+  /// elapsed: time taken
+  /// outcome: success, negative, or error code
+  /// is_negative_lookup: true if a lookup returned negative
+  /// is_git_op: true if in the .git subtree
   fn record_trace(
     &self,
-    opcode: &str,
-    inode: u64,
+    op: crate::trace::Op,
+    ino: u64,
     pid: u32,
     elapsed: Duration,
-    errno: i32,
+    outcome: crate::trace::Outcome,
     is_negative_lookup: bool,
-    is_git_getattr: bool,
-    is_git_lookup: bool,
-    is_open: bool,
+    is_git_op: bool,
   ) {
     let latency_us = elapsed.as_micros() as u64;
-    self.trace.record(
-      opcode,
-      inode,
-      pid,
-      latency_us,
-      errno,
-      is_negative_lookup,
-      is_git_getattr,
-      is_git_lookup,
-      is_open,
-    );
+    self.trace.record(op, ino, pid, latency_us, outcome, is_negative_lookup, is_git_op);
   }
 
   /// Convert a fuser::Errno to its raw libc error code for tracing.
@@ -2339,12 +2335,16 @@ impl Filesystem for GfsFilesystem {
     let start = std::time::Instant::now();
     let parent_ino = parent.0;
     self.spawn(async move {
-      let mut is_negative = false;
-      let mut is_git_lookup = false;
-      let mut errno_result = 0;
-
       let Some(parent) = fs.record(parent_ino) else {
-        fs.record_trace("lookup", parent_ino, pid, start.elapsed(), libc::ESTALE as i32, false, false, false, false);
+        fs.record_trace(
+          crate::trace::Op::Lookup,
+          parent_ino,
+          pid,
+          start.elapsed(),
+          crate::trace::Outcome::Err(libc::ESTALE as i32),
+          false,
+          false,
+        );
         return reply.error(Errno::ESTALE);
       };
 
@@ -2352,7 +2352,6 @@ impl Filesystem for GfsFilesystem {
       // `.git` entry could not shadow it. Git refuses to record one, but the
       // ordering costs nothing and removes the question.
       if Gfs::routes_to_git(&parent, &name) {
-        is_git_lookup = true;
         let path = parent.path.join(&name);
         let parent_rel = git_rel(&parent.path).unwrap_or_default().to_vec();
         match fs.lookup_git(&path).await {
@@ -2363,16 +2362,31 @@ impl Filesystem for GfsFilesystem {
               .expect("inode table")
               .insert_lookup(path, node);
             fs.bump(|s| s.lookups += 1);
-            fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, false, false, is_git_lookup, false);
+            fs.record_trace(
+              crate::trace::Op::Lookup,
+              parent_ino,
+              pid,
+              start.elapsed(),
+              crate::trace::Outcome::Ok,
+              false,
+              true,
+            );
             reply.entry(&fs.config.git_ttl, &fs.attr(&record), generation(&record));
           }
           Ok(None) => {
             fs.bump(|s| s.negative_lookups += 1);
-            is_negative = true;
             // The negative dentry ADR 0011 requires on the object namespace:
             // Git probes thousands of absent loose objects per command, and
             // this is what keeps the repeats inside the kernel.
-            fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, is_negative, false, is_git_lookup, false);
+            fs.record_trace(
+              crate::trace::Op::Lookup,
+              parent_ino,
+              pid,
+              start.elapsed(),
+              crate::trace::Outcome::Negative,
+              true,
+              true,
+            );
             reply.entry(
               &fs.git_negative_ttl(&parent_rel),
               &negative_attr(),
@@ -2381,8 +2395,16 @@ impl Filesystem for GfsFilesystem {
           }
           Err(errno) => {
             fs.bump(|s| s.errors += 1);
-            errno_result = Gfs::errno_to_i32(errno);
-            fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, false, false, is_git_lookup, false);
+            let errno_code = Gfs::errno_to_i32(errno);
+            fs.record_trace(
+              crate::trace::Op::Lookup,
+              parent_ino,
+              pid,
+              start.elapsed(),
+              crate::trace::Outcome::Err(errno_code),
+              false,
+              true,
+            );
             reply.error(errno);
           }
         }
@@ -2402,26 +2424,49 @@ impl Filesystem for GfsFilesystem {
             .expect("inode table")
             .insert_lookup(path, node);
           fs.bump(|s| s.lookups += 1);
-          fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, is_negative, false, false, false);
+          fs.record_trace(
+            crate::trace::Op::Lookup,
+            parent_ino,
+            pid,
+            start.elapsed(),
+            crate::trace::Outcome::Ok,
+            false,
+            false,
+          );
           reply.entry(&fs.config.ttl, &fs.attr(&record), generation(&record));
         }
         Ok(None) => {
           fs.bump(|s| s.negative_lookups += 1);
-          is_negative = true;
           *fs.last_negative.lock().expect("last negative") = Some(std::time::Instant::now());
           // A negative entry with a TTL, which is what an immutable commit
           // permits: the kernel stops asking. Signalled by inode zero, the
           // low-level FUSE convention -- `reply.error(ENOENT)` would be correct
           // but would force an upcall for every repeated miss, and a compiler
           // searching an include path produces thousands of them.
-          fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, is_negative, false, false, false);
+          fs.record_trace(
+            crate::trace::Op::Lookup,
+            parent_ino,
+            pid,
+            start.elapsed(),
+            crate::trace::Outcome::Negative,
+            true,
+            false,
+          );
           reply.entry(&fs.config.negative_ttl, &negative_attr(), GENERATION);
         }
         Err(e) => {
           fs.bump(|s| s.errors += 1);
           let errno = errno_of(&e);
-          errno_result = Gfs::errno_to_i32(errno);
-          fs.record_trace("lookup", parent_ino, pid, start.elapsed(), errno_result, false, false, false, false);
+          let errno_code = Gfs::errno_to_i32(errno);
+          fs.record_trace(
+            crate::trace::Op::Lookup,
+            parent_ino,
+            pid,
+            start.elapsed(),
+            crate::trace::Outcome::Err(errno_code),
+            false,
+            false,
+          );
           reply.error(errno);
         }
       }
@@ -2455,9 +2500,16 @@ impl Filesystem for GfsFilesystem {
       Some(record) if record.node.is_git() => {
         let fs = Arc::clone(&self.fs);
         self.spawn(async move {
-          let is_git_getattr = true;
           let Some(rel) = git_rel(&record.path).map(<[u8]>::to_vec) else {
-            fs.record_trace("getattr", ino.0, pid, start.elapsed(), libc::ESTALE as i32, false, is_git_getattr, false, false);
+            fs.record_trace(
+              crate::trace::Op::Getattr,
+              ino.0,
+              pid,
+              start.elapsed(),
+              crate::trace::Outcome::Err(libc::ESTALE as i32),
+              false,
+              true,
+            );
             return reply.error(Errno::ESTALE);
           };
           let git = Arc::clone(&fs.git);
@@ -2470,33 +2522,82 @@ impl Filesystem for GfsFilesystem {
               };
               match refreshed {
                 Some(record) => {
-                  fs.record_trace("getattr", ino.0, pid, start.elapsed(), 0, false, is_git_getattr, false, false);
+                  fs.record_trace(
+                    crate::trace::Op::Getattr,
+                    ino.0,
+                    pid,
+                    start.elapsed(),
+                    crate::trace::Outcome::Ok,
+                    false,
+                    true,
+                  );
                   reply.attr(&fs.config.git_ttl, &fs.attr(&record));
                 }
                 None => {
-                  fs.record_trace("getattr", ino.0, pid, start.elapsed(), libc::ESTALE as i32, false, is_git_getattr, false, false);
+                  fs.record_trace(
+                    crate::trace::Op::Getattr,
+                    ino.0,
+                    pid,
+                    start.elapsed(),
+                    crate::trace::Outcome::Err(libc::ESTALE as i32),
+                    false,
+                    true,
+                  );
                   reply.error(Errno::ESTALE);
                 }
               }
             }
             Ok(Err(e)) => {
               let errno = errno_io(&e);
-              fs.record_trace("getattr", ino.0, pid, start.elapsed(), Gfs::errno_to_i32(errno), false, is_git_getattr, false, false);
+              let errno_code = Gfs::errno_to_i32(errno);
+              fs.record_trace(
+                crate::trace::Op::Getattr,
+                ino.0,
+                pid,
+                start.elapsed(),
+                crate::trace::Outcome::Err(errno_code),
+                false,
+                true,
+              );
               reply.error(errno);
             }
             Err(_) => {
-              fs.record_trace("getattr", ino.0, pid, start.elapsed(), libc::EIO as i32, false, is_git_getattr, false, false);
+              fs.record_trace(
+                crate::trace::Op::Getattr,
+                ino.0,
+                pid,
+                start.elapsed(),
+                crate::trace::Outcome::Err(libc::EIO as i32),
+                false,
+                true,
+              );
               reply.error(Errno::EIO);
             }
           }
         });
       }
       Some(record) => {
-        self.fs.record_trace("getattr", ino.0, pid, start.elapsed(), 0, false, false, false, false);
+        self.fs.record_trace(
+          crate::trace::Op::Getattr,
+          ino.0,
+          pid,
+          start.elapsed(),
+          crate::trace::Outcome::Ok,
+          false,
+          false,
+        );
         reply.attr(&self.fs.config.ttl, &self.fs.attr(&record));
       }
       None => {
-        self.fs.record_trace("getattr", ino.0, pid, start.elapsed(), libc::ESTALE as i32, false, false, false, false);
+        self.fs.record_trace(
+          crate::trace::Op::Getattr,
+          ino.0,
+          pid,
+          start.elapsed(),
+          crate::trace::Outcome::Err(libc::ESTALE as i32),
+          false,
+          false,
+        );
         reply.error(Errno::ESTALE);
       }
     }
@@ -2576,7 +2677,15 @@ impl Filesystem for GfsFilesystem {
     let start = std::time::Instant::now();
     self.spawn(async move {
       let Some(record) = fs.record(ino.0) else {
-        fs.record_trace("open", ino.0, pid, start.elapsed(), libc::ESTALE as i32, false, false, false, true);
+        fs.record_trace(
+          crate::trace::Op::Open,
+          ino.0,
+          pid,
+          start.elapsed(),
+          crate::trace::Outcome::Err(libc::ESTALE as i32),
+          false,
+          false,
+        );
         return reply.error(Errno::ESTALE);
       };
       if writable && record.node.is_odb() {
@@ -2683,14 +2792,21 @@ impl Filesystem for GfsFilesystem {
         .expect("file handles")
         .insert(handle, Arc::clone(&state));
       fs.bump(|s| s.opens += 1);
+      fs.record_trace(
+        crate::trace::Op::Open,
+        ino.0,
+        pid,
+        start.elapsed(),
+        crate::trace::Outcome::Ok,
+        false,
+        false,
+      );
       match &*state {
         FileState::Kernel { backing, .. } => {
           fs.bump(|s| s.passthrough_opens += 1);
-          fs.record_trace("open", ino.0, pid, start.elapsed(), 0, false, false, false, true);
           reply.opened_passthrough(FileHandle(handle), flags, &backing.id)
         }
         _ => {
-          fs.record_trace("open", ino.0, pid, start.elapsed(), 0, false, false, false, true);
           reply.opened(FileHandle(handle), flags);
         }
       }
