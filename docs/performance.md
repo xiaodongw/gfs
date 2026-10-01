@@ -157,6 +157,27 @@ process running, and a host from before a rebuild still serves the old
 binary on its socket — list them with `pgrep -af '^.*/gfs-fuse --socket'`
 and kill them before a run.
 
+## Per-operation tracing
+
+The daemon maintains an always-on trace ring of recent FUSE requests, with
+per-process operation counts and special metrics (negative lookups, .git
+operations). View with `gfs inspect --trace`:
+
+```sh
+gfs inspect --trace --json | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+print('Recent requests:', len(data['trace']))
+print('Top processes:', data['trace_process_stats'][:5])
+"
+```
+
+Each entry records opcode, inode, pid, microsecond latency, and outcome
+(success, negative, or errno). The per-process counters gate Phases 3 and 6a:
+if a real workload shows zero negative lookups or .git operations, those
+phases' TTL changes are unneeded. The measurements cost <1 µs per request on
+the hot path and stay always-on.
+
 ## The numbers on 2026-09-03
 
 Full tables with every column are in the two results pages; this is the
