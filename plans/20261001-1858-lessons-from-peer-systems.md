@@ -295,6 +295,105 @@ No other test slept to wait out a TTL.
   daemon to write the index under Git's `index.lock`. Expect a likely no-go:
   VFS for Git needed `core.virtualFilesystem` in its Git fork for exactly this.
   Two days to find out.
+
+**Status 2026-10-02: no-go. A cheaper partial win found: prune the seeded
+untracked cache.** Git 2.54, universe `master` (1 397 674 entries), private
+local mount, release build of `f6ac009`. Spike code in `spikes/sparse-index/`
+(`probe-throwaway.sh`, `probe-gfs.sh`, `measure-status.sh`, `untr.py`). The
+sparse indexes were built in a `--shared --no-checkout` scratch clone
+(`read-tree -mu HEAD`, `sparse-checkout set`) and copied in; no
+`git sparse-checkout` ran in a gfs workspace.
+
+The prize is real, but only with an untracked cache Git would never write:
+
+| warm `git status`, median of 5 | index | time | dirs visited |
+| --- | --- | ---: | ---: |
+| today (full index, full UNTR) | 154 MB, v4 | 1.87 s | 406 121 |
+| sparse, root-only cone, UNTR as Git rebuilt it | 20 MB | 15.9 s | 405 171 |
+| sparse, root-only cone, UNTR = root alone (hand-pruned) | 78 KB | **0.025 s** | 1 |
+| sparse, cone of `devtools/ai`, `ci/phoenix`, `kubernetes/config` (16 221 entries), UNTR pruned to the cone | 2.5 MB | **0.047 s** | 3 050 |
+
+Why Git's own result is 8x *worse*: every out-of-cone directory exists on
+disk, so `read_directory` recurses into each (it is "in the index" as a
+sparse-directory entry) and the first lookup of a path inside one expands the
+whole index (`ensure_full_index`, 4.9 s from trees, plus 6.6 s again after the
+write). Even leaves at the sparse directories expand it: Git probes each
+directory's absent `.gitignore` in the index (`read_skip_worktree_file_from_index`
+→ `index_name_pos`), which expands. Every write then re-collapses
+(`convert_to_sparse`), which drops `FSMN`, so the next status has no token.
+The first status on the Git-built path was 79.6 s (405 171 `opendir`).
+
+Agent-edit cases. Throwaway = a plain clone of this repo with every file put
+back after `sparse-checkout set` (sparse and full index give the same answers
+except where noted). gfs = the cone-of-3 sparse index above.
+
+| case | throwaway | gfs |
+| --- | --- | --- |
+| edit a tracked file outside the cone: `status`, `diff`, `diff HEAD` | wrong-silently (nothing shown) | wrong-silently; status 43.8 s, index expanded (fsmonitor names the path, `index_name_pos` expands) |
+| `git commit -a` with that edit | wrong-silently ("nothing to commit") | wrong-silently |
+| `git add <edited outside path>` | refused, rc 1 ("outside of your sparse-checkout definition") | refused, rc 1 |
+| `git add --sparse <that path>` | rc 0, nothing staged | rc 0, nothing staged |
+| `git add <unmodified outside path>` | refused, rc 1 | not run |
+| `git add -A` / `git add .` with an outside edit or delete | rc 0, nothing staged | rc 0, nothing staged (42–45 s) |
+| delete a tracked file outside the cone | wrong-silently | wrong-silently |
+| new file in a new directory outside the cone | `status` shows `?? crates/newdir/`; `add -A` refused, rc 1 | the same; status 16 s |
+| new file in an existing outside directory | shown as `??` | not run separately |
+| `git stash` / `pop`, edits inside and outside | inside stashed and restored; outside edit left behind, unmentioned | outside-only: "No local changes to save"; inside (control): correct |
+| `git checkout -- <outside>` / `git restore` | refused, "did not match any file(s) known to git" (full index: `restore --ignore-skip-worktree-bits` works) | refused |
+| `git grep` over the tree | silently searches the cone only | silently the cone only (0 hits in `security/`, where `grep -r` finds one) |
+| edit inside the cone (control) | correct | correct |
+
+Widening. Rewriting `info/sparse-checkout` alone changes nothing: the
+skip-worktree bits live in the index, `status` stays silent and `git add` is
+still refused, and Git does not re-expand a sparse-directory entry that the
+patterns now cover. Only commands that run `unpack_trees`'s sparsity update
+clear the bits: `git sparse-checkout add`/`set`/`reapply` do, leaving the
+edited file alone, but they also **delete every clean out-of-cone directory on
+disk** (`clean_tracked_sparse_directories`): 308 of 337 files gone on the
+throwaway, with `sparse.expectFilesOutsideOfPatterns = true` set. Through gfs
+that is a whiteout per file. Setting the option to `false` makes Git clear the
+bit of every present file (all of them in gfs), which is a full index again.
+So the daemon would have to rewrite `.git/index` itself, under `index.lock`.
+Both no-go conditions hold. Also observed: `update-index`, `reset` and `commit`
+did not collapse a full or partly expanded index on write; `status` did.
+
+**Partial win: a pruned `UNTR`, full index, no skip-worktree.** With
+fsmonitor on, Git trusts a valid untracked-cache record without `lstat` and
+visits only the children it lists (`read_cached_dir`). A directory recorded
+as a valid leaf with no children is never descended into. A path the
+fsmonitor answer names below a leaf creates and invalidates records down
+that chain. Git then reads the leaf's subtree from disk once and keeps it
+recorded. The daemon's answer already names every overlay path relative to
+the pin, so nothing untracked can hide below a leaf. Same mount, `untr.py prune --expand depth:N`
+on the seeded index:
+
+| `UNTR` records | warm status | `read_directory` | `.git/index` |
+| --- | ---: | ---: | ---: |
+| 406 121 (today) | 1.91 s | 1.46 s | 154.8 MB |
+| depth 1: 612 | **0.39 s** | 0.002 s | 134.5 MB |
+| depth 2: 12 931 | **0.42 s** | 0.036 s | 135.1 MB |
+| depth 3: 54 394 | 0.56 s | 0.17 s | 137.3 MB |
+| `status.showUntrackedFiles=no` (for scale) | 0.42 s | 0 | 154.8 MB |
+
+What's left is the index read (0.18–0.2 s) and refresh (0.08 s). At depth 2,
+correctness was checked in the workspace:
+- A new file under the leaf `security/conf` showed as `??`. Its first status
+  took 1.68 s (4 822 `opendir`), the next 0.75 s.
+- An edit and a delete under two other leaves showed `M` and `D`: 1.34 s,
+  1 108 `opendir`.
+- `git add -A` staged all three.
+- A new file under the worst leaf, `infrastructure-as-code/generated_output`
+  (87 161 directories below it), took 7.6 s once (87 165 `opendir`), then
+  1.19 s with that subtree recorded.
+
+`git add -A` does not use the untracked cache, so it takes ~35 s with either
+cache (34.7 vs 35.7 s, warm). Choosing leaves by subtree size bounds the
+first-touch walk instead of the depth. These are record counts computed from
+the universe cache, not timed: leaves with ≤ 1 024 directories below need
+21 513 records, ≤ 256 need 47 834. Follow-up (small): `with_workspace_caches`
+writes only the directories whose subtree exceeds the cap, plus their
+children as leaves. Measure warm status and the first-touch walk before
+choosing the cap.
 - **6b. Bazel content digests in xattrs** (Bazel
   `--unix_digest_hash_attribute_name`, SrcFS/Buildbarn pattern), only if
   Bazel builds run inside gfs workspaces: expose a SHA-256 per blob, computed
@@ -384,6 +483,18 @@ Suggested order: 0 → 1 → 2 → 3 → 6a → 4 → 5 → 7; 6b when Bazel is 
   notifications at the measured ~1.5 µs each, about 0.2 s (an estimate; not
   measured as a flush), off the FUSE threads. The kernel then asks each
   name once more.
+- **Phase 6a: no-go on sparse index; take the untracked-cache half instead.**
+  The sparse index's speed comes from Git not visiting out-of-cone
+  directories. Git gets that from their absence on disk, which gfs cannot
+  offer. Faking it took a hand-pruned `UNTR`, and that pruned `UNTR` delivers
+  most of the win (1.87 → 0.39–0.42 s) on its own, without skip-worktree.
+  Skip-worktree costs every case in the table above, and keeping it right
+  needs the daemon to write `.git/index` behind Git. Rejected: daemon-written
+  index updates under `index.lock` (races every Git command and gitstatusd's
+  mmap, and an edit landing mid-command is lost); `sparse-checkout add` from
+  the daemon (deletes the tree); `expectFilesOutsideOfPatterns = false`
+  (clears every bit, since every file is present); a daemon that rewrites
+  `.git/index` on read (a Git fork's job done in FUSE, VFS for Git's path).
 - **Instrumentation before tuning.** Phases 3 and 6a are gated on numbers
   Phase 0 produces; EdenFS's own tuning came from per-fetch context and trace
   rings, and gfs's last three plans each found the real cost only after
@@ -431,6 +542,17 @@ Suggested order: 0 → 1 → 2 → 3 → 6a → 4 → 5 → 7; 6b when Bazel is 
   The `faults` test is flaky on both paths and is not new: run as its whole
   binary, it failed in 8 of 10 runs after this change and 9 of 10 at
   `f93d16c`, and it passed 15 of 15 alone in both builds.
+- **Phase 6a limits.** One mount and one clone, release build, kernel 5.4.
+  The "Git-built" sparse rows are what Git did starting from the hand-installed
+  index; Git never built a sparse index in gfs from scratch. The pruned-`UNTR`
+  numbers kept the seed's fsmonitor token. A `/` answer (token from another
+  generation) makes Git `lstat` every recorded directory, and each one
+  mismatches the zeroed stat data, so the whole tree is walked. That is what
+  the full cache does today too. A changed root `.gitignore` invalidates every
+  record, which is also a full walk, as today. Source read: Git v2.54.0
+  `dir.c` (`read_cached_dir`, `valid_cached_dir`, `treat_directory`,
+  `add_patterns`), `read-cache.c` (`index_name_stage_pos`), `sparse-index.c`,
+  `fsmonitor.c`, `builtin/sparse-checkout.c`.
 - The VFS for Git and Scalar repos are both active: VFS for Git with
   maintenance commits (CI retries, a `reset --mixed` fix), Scalar's
   standalone repo with housekeeping, the code itself in `git/git`.
