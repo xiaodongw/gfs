@@ -195,6 +195,83 @@ cache plus what the daemon had; it does not grow with the file count.
 - Gate: Phase 0's counters show negative lookups or `.git` getattrs are a
   measurable share of a real loop.
 
+**Status 2026-10-01: landed.** `negative_ttl` 1 s → 3600 s, `git_ttl` 1 s →
+3600 s, and a new `git_state_ttl` of 1 s for `.git/gfs/**` outside the
+projection. `object_negative_ttl` stays at 60 s (m05c's number; nothing
+writes the object namespace behind the kernel, so it could be raised too, but
+nothing measured asks for it). The switch's wait for the last negative entry
+is gone. Who changes what behind the kernel, and how the kernel is now told:
+
+| writer | what changes | how the kernel is told |
+| --- | --- | --- |
+| re-pin (`gfs switch`, `gfs refresh`, the re-pin after `gfs commit`/`AdoptCommit`) | the base: names appear, disappear, change attributes and bytes | every live record invalidated (dentry + inode, regular files on a new generation), as before; **new:** every `(parent, name)` the merged view answered as absent since the last re-pin, recorded at the lookup (`Gfs::negative_ttl_for`) and taken after the swap |
+| re-pin's `seed_git_dir` | `HEAD`, `refs/heads/<branch>` and any directory it creates, `objects/info/alternates`, hooks, `gfs/config`, `config` (when changed), `packed-refs`, `index`, `gfs.json` | **new:** the seed returns every path it wrote or created, and each name is invalidated whether the kernel holds it present or absent (`Mount::invalidate_git`, `Gfs::behind_kernel`) |
+| `switch_local`, HEAD-only path | `HEAD`, a new `refs/heads/<b>` and its directories, `config` (upstream) | the same, awaited before the switch returns. Before: only names with a live record, not awaited |
+| `switch_local` before its re-pin | a new branch ref, `config` (upstream); on failure the ref is removed | the same, after the re-pin, success or failure |
+| `persist` | `.git/gfs/mount.json` | as before (generation + invalidation, not awaited); under the 1 s state TTL |
+| the overlay | `.git/gfs/overlay/**`: journal, WAL, content files, created and removed on every commit, sweep and GC of dropped copies | not invalidated; `git_state_ttl` (1 s). Daemon-private, nothing on a hot path reads it |
+| the settle sweep (Phase 2) | nothing the kernel sees: it commits rows memory already serves | nothing needed |
+| blob-reference conversion (`Content::Base`) | the row's content id; size, mode, times and bytes are unchanged (`Overlay::reference_base` refuses otherwise) | nothing needed; the inode table's record is republished |
+| `LocalRepository::import_objects` | reads the workspace's `.git/objects`, writes the clone | nothing in the mount changes |
+
+"The kernel invalidates on its own creates but not on another process's":
+the only other writer is the daemon. A process cannot reach the shadowed
+`.git` except through the daemon's retained handle (`/proc/<daemon>/fd/<n>`,
+same uid), a descriptor or working directory taken before the mount, or a
+mount namespace without the FUSE mount. All three are outside the model, as
+ADR 0011 already assumed for the object namespace. Every create, rename and
+unlink through the mount the kernel tracks itself. Ordering with a re-pin:
+the lookup reads an epoch before it reads the pin and records its absence
+only if the epoch has not moved; the re-pin bumps the epoch after the swap,
+and `FUSE_NOTIFY_INVAL_ENTRY` takes the parent directory's lock that an
+in-flight lookup holds, so an invalidation never lands before the dentry it
+targets. The record is capped at 131 072 names, and at the cap it is flushed
+(invalidated in the background) and restarted.
+
+Universe (1.32M files), private local mount of `master`, zero-message open
+(the default here), release builds, same clone minutes apart, two rounds
+each (second round shown, caches warm on both): before = `f93d16c` built in a
+worktree, after = this change. Requests are `gfs inspect --trace` deltas.
+
+| | before | after |
+| --- | ---: | ---: |
+| requests per warm `git status` (2nd–5th run) | 4 298 | 13 |
+| … of which negative lookups | 4 272 | 1 |
+| … other ops | 4 289 `lookup`, 2 `getattr`, `create`/`unlink` of the lock, 1 `opendir` | 3 `lookup`, 3 `getattr`, the same lock and `opendir` |
+| warm `git status`, median of 5 | 2.00 s (1.99–2.04) | 1.93 s (1.93–1.97) |
+| 10 in a row: negatives per run | 4 272 every run | 1 every run |
+| 10 in a row: time, median | 1.99 s | 1.93 s |
+| `gfs switch --detach master~60` (316 files apart) | 1.58 s | 1.52 s |
+| `gfs switch master` back | 1.58 s | 1.52 s |
+| re-pin phases away / back, ms: resolve, index, seed+rebind, swap, invalidate | 173, 298, 889, 32, 50 / 165, 298, 898, 28, 43 | 168, 284, 879, 26, 21 / 159, 273, 896, 28, 19 |
+| names invalidated per re-pin | 7 527 | 11 973 (+4 446 recorded absences) |
+| first `git status` after each switch | 3.36 / 3.50 s, 4 455 negatives | 3.35 / 3.50 s, 4 453 negatives |
+
+The remaining negative per status is Git's own `.git/index.lock` probe before
+it creates and unlinks the lock; the unlink expires that dentry itself. The
+first warm status after a full one also does 2 579 `getattr`s in both builds
+(the `.gitignore` files the full status read). The status after a switch is a
+full rescan in both builds (the fsmonitor token names the old generation),
+so its 4 453 negatives are the ones the switch invalidated, asked for once.
+Invalidation got faster despite more names because past 10 000 it runs on 8
+threads. The wait for the last negative entry cost nothing in this sequence:
+the switch's phases add up to its total in both builds, because the last
+absence came more than 1 s before the switch. It did cost up to 1 s right
+after a lookup. The first round's before switch-away took 7.62 s, which was
+a cold index build for `master~60` (`resolve` 3.1 s, `index` 3.4 s), so the
+second round is the one compared. The time saved per status, ~70 ms, is
+about 4 270 lookups at ~16 µs. The status itself is still Git walking
+404k untracked-cache directories (Phase 0), which only Phase 6a addresses.
+
+Tests: `lifecycle::switching_to_another_commit_changes_what_already_cached_paths_read`
+polled for up to 4 s for a name a switch adds (`docs/guide.md`, under the
+root-level absence `docs`). It now asserts it immediately.
+`local::what_a_switch_changes_behind_the_kernel_is_visible_when_it_returns`
+covers a re-pin in local mode (a root name appears, one goes, `HEAD`, the
+new branch ref Git had found absent, `git status`) and the HEAD-only
+`switch -c`, with no sleep. Both fail with the invalidations disabled.
+No other test slept to wait out a TTL.
+
 **Phase 4 — EdenFS's inode unloading, for memory.**
 - Measure bytes per looked-up name (2.5 GB / ~1.8M names ≈ 1.4 KB today).
   First fix the representation (path interning, compact records); only then
@@ -285,6 +362,28 @@ Suggested order: 0 → 1 → 2 → 3 → 6a → 4 → 5 → 7; 6b when Bazel is 
   `ESTALE`.** When the cap evicts a parked descriptor, or the victim was not
   held when renamed, the only other answer is the file now at the path,
   which is exactly the bug (d) is about.
+- **Phase 3: record absences rather than wait them out, or invalidate their
+  parents.** A re-pin already invalidates every live directory. `d_invalidate`
+  then prunes that directory's unused children, negative ones included, so
+  most absences would go anyway. That leaves the root (never invalidated) and
+  depends on dcache behaviour the FUSE protocol does not promise. Recording
+  `(parent, name)` costs one hash insert per negative answer and roughly
+  70 bytes per name (estimated, not measured), and does not depend on the
+  kernel's pruning. The local-mode switch test passed its re-pin's `.git` half with the
+  seed's invalidation disabled for exactly this reason: `refs/heads` was
+  invalidated as a live directory.
+- **Phase 3: `.git/gfs/` keeps a short TTL.** The overlay commits its
+  journal and creates and removes content files behind the kernel all the
+  time, and invalidating each would put notifications on the write path for
+  a directory nobody reads through the mount. Everything else in `.git` is
+  written by Git through the kernel or by a daemon writer that now reports
+  its paths, so it gets the long TTL.
+- **Phase 3: flush the absence record at a cap, not degrade.** The
+  alternatives were a short TTL or none for names past the cap (which brings
+  back the wait or the round trips) and an unbounded set. A flush is 131k
+  notifications at the measured ~1.5 µs each, about 0.2 s (an estimate; not
+  measured as a flush), off the FUSE threads. The kernel then asks each
+  name once more.
 - **Instrumentation before tuning.** Phases 3 and 6a are gated on numbers
   Phase 0 produces; EdenFS's own tuning came from per-fetch context and trace
   rings, and gfs's last three plans each found the real cost only after
@@ -316,6 +415,22 @@ Suggested order: 0 → 1 → 2 → 3 → 6a → 4 → 5 → 7; 6b when Bazel is 
   blocker, pass in both modes. Found by them on the old path and fixed: a
   write through a descriptor whose file was renamed over republished the
   new file's row, so the old inode's size went stale.
+- **Phase 3 limits.** A hard link inside `.git` gets two inode numbers (one
+  per path), so a write through one name leaves the other's cached
+  attributes stale for `git_ttl` (an hour, was 1 s). Git links only to
+  rename a temporary object into place and then unlinks the temporary name,
+  so no lasting pair exists in practice. A process that writes the shadowed
+  `.git` through the daemon's `/proc/<pid>/fd` handle is not seen for an
+  hour.
+- **Phase 3 test runs** (`cargo test -p gfs-overlay -p gfs-git -p gfs-mount
+  -p gfs-cli -p gfs-fuse --no-fail-fast`). Default: 473 passed, 3 failed:
+  `mutations::a_recreated_directory_does_not_show_the_base_children_it_replaced`,
+  `prefetch::reading_a_directory_through_fetches_the_rest_of_it`,
+  `faults::a_deleted_base_directory_recreated_and_refilled_stays_consistent`.
+  `GFS_TEST_ZERO_MESSAGE_OPEN=off`: 474 passed, 2 failed (the first two).
+  The `faults` test is flaky on both paths and is not new: run as its whole
+  binary, it failed in 8 of 10 runs after this change and 9 of 10 at
+  `f93d16c`, and it passed 15 of 15 alone in both builds.
 - The VFS for Git and Scalar repos are both active: VFS for Git with
   maintenance commits (CI retries, a `reset --mixed` fix), Scalar's
   standalone repo with housekeeping, the code itself in `git/git`.
