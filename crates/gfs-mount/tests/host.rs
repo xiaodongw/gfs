@@ -204,6 +204,7 @@ async fn a_client_from_another_state_format_is_refused_rather_than_served() {
     local_clone: None,
     writeback_cache: false,
     prewarm: false,
+    pin: None,
   };
   let HostResponse::Error { code, .. } =
     call(&socket, HostRequest::CreateMount(Box::new(request))).await
@@ -251,6 +252,7 @@ async fn a_mount_created_over_the_host_socket_is_usable_immediately() {
     local_clone: None,
     writeback_cache: false,
     prewarm: false,
+    pin: None,
   };
   let HostResponse::Mounted(report) =
     call(&socket, HostRequest::CreateMount(Box::new(request))).await
@@ -268,4 +270,100 @@ async fn a_mount_created_over_the_host_socket_is_usable_immediately() {
   };
   assert_eq!(content, b"# basic\n");
   assert_eq!(report.workspace, workspace.display().to_string());
+}
+
+/// What a reboot does to a host, and what `gfs remount` does about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_host_is_remounted_from_its_record_until_unmounted() {
+  use gfs_mount::registry::{self, Registry};
+  use gfs_types::LeaseState;
+
+  let backend = Backend::start("basic").await;
+  let tmp = tempfile::tempdir().unwrap();
+  let index = tmp.path().join("state/workspaces.json");
+  let workspace = tmp.path().join("ws");
+  let host_on = |dir: &str| {
+    let dir = tmp.path().join(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = host_config(&backend, &dir);
+    config.registry = Some(index.clone());
+    let (host, listener) = MountHost::bind(config).unwrap();
+    tokio::spawn(Arc::clone(&host).serve(listener));
+    host
+  };
+
+  let first = host_on("first");
+  let request = gfs_mount::control::MountRequest {
+    state_format_version: gfs_types::STATE_FORMAT_VERSION,
+    workspace: workspace.clone(),
+    cache_dir: tmp.path().join("cache"),
+    repository_id: backend.repo_id.as_str().to_owned(),
+    revision_selector: "main".to_owned(),
+    cache_quota_bytes: 1 << 30,
+    overlay_quota_bytes: 3 << 20,
+    allow_other: false,
+    fuse_threads: None,
+    dispatch: Default::default(),
+    grpc_endpoint: None,
+    http_endpoint: None,
+    token: None,
+    local_clone: None,
+    writeback_cache: false,
+    prewarm: false,
+    pin: None,
+  };
+  let original = first.create_mount(request).await.unwrap();
+  let w = workspace.clone();
+  on_fs(move || std::fs::write(w.join("notes.txt"), b"unsaved work\n").unwrap()).await;
+  assert_eq!(
+    Registry::new(&index).list().unwrap(),
+    vec![workspace.clone()]
+  );
+
+  // The SIGTERM a reboot sends ends here. The record stays, released, with
+  // no credential in it; the workspace stays remembered.
+  first.shutdown().await;
+  let state = registry::recorded(&workspace)
+    .unwrap()
+    .expect("the record survives");
+  assert_eq!(state.lease.state, LeaseState::Released);
+  assert!(state.lease.capability.is_empty());
+  assert_eq!(state.options.as_ref().unwrap().overlay_quota_bytes, 3 << 20);
+  assert_eq!(
+    Registry::new(&index).list().unwrap(),
+    vec![workspace.clone()]
+  );
+
+  // `gfs remount`, on a fresh host: same commit, same ref, same options, and
+  // the edit made before the stop is still there.
+  let second = host_on("second");
+  let fallback = state.options.clone().unwrap();
+  let request = registry::remount_request(&state, &fallback).unwrap();
+  let remounted = second.create_mount(request).await.unwrap();
+  assert_eq!(remounted.commit, original.commit);
+  assert_eq!(remounted.ref_name.as_deref(), Some("refs/heads/main"));
+  let w = workspace.clone();
+  let notes = on_fs(move || std::fs::read(w.join("notes.txt")).unwrap()).await;
+  assert_eq!(notes, b"unsaved work\n");
+  let state = registry::recorded(&workspace).unwrap().unwrap();
+  assert_eq!(
+    state.revision_selector, "main",
+    "refresh still follows the branch"
+  );
+  assert_eq!(state.lease.state, LeaseState::Active);
+
+  // An explicit unmount is the one thing that forgets it.
+  let socket = gfs_mount::state::workspace_control_socket(&workspace);
+  let reply = on_fs(move || control::call(&socket, &Request::Unmount).unwrap()).await;
+  assert!(matches!(reply, Response::Unmounted));
+  // The host forgets after the reply is written, on the mount's own task.
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+  while !Registry::new(&index).list().unwrap().is_empty() {
+    assert!(
+      std::time::Instant::now() < deadline,
+      "the unmounted workspace is still remembered"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+  }
+  assert!(registry::recorded(&workspace).unwrap().is_none());
 }

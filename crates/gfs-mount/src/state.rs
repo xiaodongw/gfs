@@ -120,6 +120,41 @@ pub struct MountState {
   pub generation: u64,
   pub lease: LeaseRecord,
   pub daemon_pid: u32,
+  /// What the mount was asked for beyond its pin, so `gfs remount` can ask
+  /// again. Absent in a file written before it was recorded.
+  #[serde(default)]
+  pub options: Option<MountOptions>,
+}
+
+/// The knobs a `gfs mount` set, as `mount.json` keeps them for a remount.
+///
+/// Never the token: a remount takes the caller's, as a mount does.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MountOptions {
+  pub cache_dir: PathBuf,
+  pub cache_quota_bytes: u64,
+  pub overlay_quota_bytes: u64,
+  pub allow_other: bool,
+  /// `None` when the mount took the host's default, so a remount takes the
+  /// default of the host it lands on rather than freezing an old one.
+  pub fuse_threads: Option<usize>,
+  pub dispatch: crate::fs::Dispatch,
+  pub writeback_cache: bool,
+  pub prewarm: bool,
+}
+
+/// The commit a remount goes back to, and the ref it was on.
+///
+/// Asked for instead of re-resolving the selector: after a reboot `main` may
+/// have moved, and the overlay refuses to reopen edits against a different
+/// base, as the local-commits check refuses commits based elsewhere. The ref
+/// name is carried because resolving a bare commit names no branch, and the
+/// seeded `HEAD` would come back detached.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RecordedPin {
+  /// Unqualified hex, the form a selector takes.
+  pub commit: String,
+  pub ref_name: Option<String>,
 }
 
 impl MountState {
@@ -217,6 +252,7 @@ mod tests {
         capability: "gfs1.secret".to_owned(),
       },
       daemon_pid: 4242,
+      options: None,
     }
   }
 

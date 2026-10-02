@@ -76,6 +76,10 @@ pub struct HostConfig {
   /// hydration budget, because eviction degrades to slowness rather than
   /// refusal and a host with disk to spare should not pay re-fetches for it.
   pub odb_residency_bytes: u64,
+  /// The machine-wide list of mounted workspaces `gfs remount` reads
+  /// ([`crate::registry`]). `None` remembers nothing: a test host, or a
+  /// foreground session whose Ctrl-C means "unmount".
+  pub registry: Option<PathBuf>,
 }
 
 /// Where a host listens when nobody says otherwise.
@@ -243,6 +247,7 @@ impl MountHost {
       },
       local_clone: request.local_clone,
       prewarm: request.prewarm,
+      pin: request.pin,
       revision_selector: request.revision_selector,
       cache_quota_bytes: request.cache_quota_bytes,
       fs: {
@@ -337,8 +342,33 @@ impl MountHost {
         return Err(e);
       }
     };
-    self.register(workspace, Arc::clone(&mount), listener);
+    self.register(workspace.clone(), Arc::clone(&mount), listener);
+    // After the mount is up, so the registry never names a workspace that was
+    // refused. A failure costs a later remount, not this mount.
+    if let Some(registry) = self.registry() {
+      if let Err(e) = registry.add(&workspace) {
+        tracing::warn!(error = %e.message, "remembering the workspace for `gfs remount` failed");
+      }
+    }
     Ok(mount)
+  }
+
+  fn registry(&self) -> Option<crate::registry::Registry> {
+    self
+      .config
+      .registry
+      .clone()
+      .map(crate::registry::Registry::new)
+  }
+
+  /// An explicit unmount: the one teardown after which `gfs remount` should
+  /// not bring the workspace back.
+  fn unregister(&self, workspace: &Path) {
+    if let Some(registry) = self.registry() {
+      if let Err(e) = registry.remove(workspace) {
+        tracing::warn!(error = %e.message, "forgetting the unmounted workspace failed");
+      }
+    }
   }
 
   /// The mount serving a workspace, if this host has one.
@@ -469,15 +499,24 @@ impl MountHost {
     let served = Arc::clone(&mount);
     let control = tokio::spawn(
       async move {
-        match Arc::clone(&served).serve_control(listener).await {
-          Ok(()) => tracing::info!("unmount requested over the control socket"),
-          Err(e) => tracing::error!(error = %e.message, "the control socket stopped serving"),
-        }
+        let unmounted = match Arc::clone(&served).serve_control(listener).await {
+          Ok(()) => {
+            tracing::info!("unmount requested over the control socket");
+            true
+          }
+          Err(e) => {
+            tracing::error!(error = %e.message, "the control socket stopped serving");
+            false
+          }
+        };
         // Either the job asked to unmount or the socket failed. A mount that
         // cannot be reached must not stay in the registry claiming to be live,
         // and its lease has to be released either way.
         if let Some(host) = host.upgrade() {
           host.forget(&forget_key).await;
+          if unmounted {
+            host.unregister(&forget_key);
+          }
         }
       }
       .instrument(span),
@@ -525,7 +564,8 @@ impl MountHost {
     };
     entry.control.abort();
     entry.heartbeat.abort();
-    entry.mount.shutdown().await;
+    entry.mount.unmount().await;
+    self.unregister(&workspace);
     Ok(())
   }
 

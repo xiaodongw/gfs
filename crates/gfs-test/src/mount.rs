@@ -407,6 +407,7 @@ pub fn host_config(backend: &Backend, socket_dir: &Path) -> gfs_mount::HostConfi
     lease_policy: gfs_types::LeasePolicy::adr_0006(),
     fs: fs_config(),
     odb_residency_bytes: 0,
+    registry: None,
   }
 }
 
@@ -434,6 +435,7 @@ pub fn mount_spec(
     lease_policy: gfs_types::LeasePolicy::adr_0006(),
     local_clone: None,
     prewarm: false,
+    pin: None,
   }
 }
 
@@ -583,6 +585,7 @@ impl Job {
       lease_policy: gfs_types::LeasePolicy::adr_0006(),
       fs: fs_config(),
       odb_residency_bytes: 0,
+      registry: None,
     };
     let (host, listener) = gfs_mount::MountHost::bind(config).unwrap();
     tokio::spawn(Arc::clone(&host).serve(listener));
@@ -603,6 +606,7 @@ impl Job {
         lease_policy: gfs_types::LeasePolicy::adr_0006(),
         local_clone: Some(clone.clone()),
         prewarm,
+        pin: None,
       })
       .await
       .unwrap();

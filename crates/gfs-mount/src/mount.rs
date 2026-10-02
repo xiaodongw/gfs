@@ -82,7 +82,8 @@ use crate::publish::{DirectMountPublisher, MountPublisher};
 use crate::session::MountConfig;
 use crate::source::{MountBinding, SnapshotSource};
 use crate::state::{
-  prepare_state_dir, state_dir_for_workspace, workspace_control_socket, LeaseRecord, MountState,
+  prepare_state_dir, state_dir_for_workspace, workspace_control_socket, LeaseRecord, MountOptions,
+  MountState,
 };
 
 #[derive(Clone, Debug)]
@@ -106,6 +107,8 @@ pub struct MountSpec {
   /// the background once the mount is up, so the first read of a file costs
   /// what the second does. Ignored without `local_clone`.
   pub prewarm: bool,
+  /// A remount's recorded pin: resolved instead of `revision_selector`.
+  pub pin: Option<crate::state::RecordedPin>,
 }
 
 /// How much of the tree a prewarm inflates: the source's blob memory, so
@@ -493,14 +496,19 @@ impl Mount {
       }
       e
     };
-    let resolved = resolve_pin(
-      &config,
-      local.as_ref(),
-      &config.revision_selector.clone(),
-      1,
-    )
-    .await
-    .map_err(unwind)?;
+    // A remount goes back to the commit it was on and keeps the ref it was
+    // on (see `RecordedPin`); the selector stays the one `refresh` follows.
+    let selector = match &config.pin {
+      Some(pin) => pin.commit.clone(),
+      None => config.revision_selector.clone(),
+    };
+    let mut resolved = resolve_pin(&config, local.as_ref(), &selector, 1)
+      .await
+      .map_err(unwind)?;
+    if let Some(pin) = &config.pin {
+      resolved.facts.ref_name = pin.ref_name.clone();
+      resolved.pin.ref_name = pin.ref_name.clone();
+    }
     // The refusal half of the local-commits story, now that the selector is a
     // commit and the two can be compared. Mounting past the base would need a
     // rebase nobody asked for; mounting *at* it (the arm below) is how the
@@ -657,8 +665,16 @@ impl Mount {
   }
 
   fn persist(&self) -> Result<(), GfsError> {
+    self.record(LeaseState::Active)
+  }
+
+  /// Write `mount.json`. `Released` is what a teardown short of an explicit
+  /// unmount leaves: the record a remount reads, holding no credential, since
+  /// the lease it named is gone.
+  fn record(&self, lease: LeaseState) -> Result<(), GfsError> {
     let current = self.current.lock().expect("current pin");
     let health = current.monitor.health();
+    let config = &self.config;
     MountState {
       state_format_version: gfs_types::STATE_FORMAT_VERSION,
       api_version: gfs_types::API_VERSION.to_owned(),
@@ -675,12 +691,26 @@ impl Mount {
       workspace: self.config.workspace.clone(),
       generation: current.epoch,
       lease: LeaseRecord {
-        state: LeaseState::Active,
+        state: lease,
         expires_at: health.lease_expiry,
         heartbeat_interval_secs: health.heartbeat_interval_secs,
-        capability: current.client.capability_for_persistence(),
+        capability: match lease {
+          LeaseState::Active => current.client.capability_for_persistence(),
+          _ => String::new(),
+        },
       },
       daemon_pid: std::process::id(),
+      options: Some(MountOptions {
+        cache_dir: config.cache_dir.clone(),
+        cache_quota_bytes: config.cache_quota_bytes,
+        overlay_quota_bytes: config.overlay.quota_bytes,
+        allow_other: config.mount.allow_other,
+        fuse_threads: (config.mount.threads != MountConfig::default().threads)
+          .then_some(config.mount.threads),
+        dispatch: config.fs.dispatch,
+        writeback_cache: config.fs.writeback_cache,
+        prewarm: config.prewarm,
+      }),
     }
     .store(&self.state_dir())?;
     drop(current);
@@ -2450,8 +2480,12 @@ impl Mount {
     Ok(status.is_clean())
   }
 
-  /// Unpublish, unmount, release the lease, and remove the state that says a
-  /// mount is live here.
+  /// Unpublish, unmount, release the lease, and leave `mount.json` saying so.
+  ///
+  /// Every teardown short of an explicit unmount comes here — `gfs daemon
+  /// stop`, the SIGTERM a reboot sends, a control socket that failed — and
+  /// each is one a remount should be able to undo, so the record stays, marked
+  /// `Released`. [`Mount::unmount`] is the one path that removes it.
   pub async fn shutdown(self: &Arc<Self>) {
     if self.shutting_down.swap(true, Ordering::SeqCst) {
       return;
@@ -2480,10 +2514,21 @@ impl Mount {
     }
     // The workspace directory is the mount point now, so removing it is removing
     // what the job was told to use. Only the daemon's own runtime state goes:
-    // `mount.json` (through the handle — the unmount just made the on-disk path
-    // valid again, but the handle is still the reliable route) and the socket.
-    let _ = std::fs::remove_file(MountState::path(&self.state_dir()));
+    // the socket. `mount.json` is rewritten through the handle — the unmount
+    // just made the on-disk path valid again, but the handle is still the
+    // reliable route.
+    if let Err(e) = self.record(LeaseState::Released) {
+      tracing::warn!(error = %e.message, "recording the released mount failed");
+    }
     let _ = std::fs::remove_file(self.control_socket());
+  }
+
+  /// `gfs unmount`: shut down, and remove `mount.json`, so cleanup — and
+  /// `gfs remount` — can tell a workspace given up on purpose from one whose
+  /// host merely stopped.
+  pub async fn unmount(self: &Arc<Self>) {
+    self.shutdown().await;
+    let _ = std::fs::remove_file(MountState::path(&self.state_dir()));
   }
 
   /// Bind the control socket, without serving it.
@@ -2724,7 +2769,7 @@ impl Mount {
         }
       }
       Request::Unmount => {
-        self.shutdown().await;
+        self.unmount().await;
         Response::Unmounted
       }
     }
@@ -3068,17 +3113,24 @@ fn adopt_or_refuse_workspace(workspace: &Path) -> Result<(), GfsError> {
     orphans.extend(entries.flatten().map(|entry| entry.path()));
   }
   for path in orphans {
-    let _ = std::process::Command::new("fusermount3")
-      .args(["-u", "-z"])
-      .arg(&path)
-      .stdout(std::process::Stdio::null())
-      .stderr(std::process::Stdio::null())
-      .status();
+    detach(&path);
   }
 
+  // `mount.json` stays: the mount about to start rewrites it, and one that
+  // fails leaves the previous record for the next remount to retry from.
   migrate_legacy_state(workspace, &legacy_state);
-  let _ = std::fs::remove_file(MountState::path(&state_dir_for_workspace(workspace)));
   Ok(())
+}
+
+/// Lazily unmount whatever is mounted at `path`. Quiet and harmless when
+/// nothing is.
+pub(crate) fn detach(path: &Path) {
+  let _ = std::process::Command::new("fusermount3")
+    .args(["-u", "-z"])
+    .arg(path)
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .status();
 }
 
 /// Where a pre-ADR-0011 mount kept its state: the sibling `<workspace>.gfs`.

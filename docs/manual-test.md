@@ -753,12 +753,18 @@ By hand, from anywhere:
 ```sh
 gfs unmount --workspace ~/.gfs-lab/alpha   # one workspace, host keeps running
 gfs daemon stop                            # every workspace, then the host
+gfs remount                                # every workspace not unmounted, back
 ```
 
-`gfs daemon stop` unmounts each workspace as it goes, leaving the directory in
-place holding exactly its own `.git` — a plain working tree with a fat `.git`
-is what a released mount looks like (ADR 0011). `.git/gfs/mount.json` is gone,
-which is what tells cleanup the lease was released.
+Both leave the directory in place holding exactly its own `.git` — a plain
+working tree with a fat `.git` is what a released mount looks like (ADR 0011).
+They differ in what they leave in `.git/gfs/mount.json`. `gfs unmount` removes
+it and forgets the workspace. `gfs daemon stop` — and the SIGTERM a reboot
+sends, and a host killed outright — leave it, with lease `RELEASED` after a
+clean stop, and the workspace stays listed in
+`$XDG_STATE_HOME/gfs/workspaces.json`. `gfs remount` mounts each listed
+workspace again at the commit and on the ref it was on, with its edits and its
+original mount options; `gfs refresh` afterwards follows the branch.
 
 Unmount before deleting anything by hand. `rm -rf` over a live mount is both
 wrong and slow: the base is read-only so every removal fails, and ADR 0003

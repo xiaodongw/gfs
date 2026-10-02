@@ -229,6 +229,23 @@ enum Command {
     state_dir: Option<PathBuf>,
   },
 
+  /// Mount again every workspace this machine had mounted, after a reboot or a
+  /// stopped host.
+  ///
+  /// Each comes back at the commit and on the ref it was on, with the options
+  /// it was mounted with, from its own `.git/gfs/mount.json`; `gfs refresh`
+  /// afterwards follows the branch. Workspaces are remembered from their first
+  /// mount until `gfs unmount`, in `$XDG_STATE_HOME/gfs/workspaces.json`. One
+  /// that is already live is skipped; one whose record is gone is forgotten.
+  /// Exits non-zero when any workspace failed to mount.
+  Remount {
+    /// Only these workspaces. Defaults to every remembered one.
+    workspaces: Vec<PathBuf>,
+    /// How long to wait for the host to start.
+    #[arg(long, default_value_t = 30)]
+    timeout_seconds: u64,
+  },
+
   /// The `gfs-fuse` host process, and the mounts it is serving.
   Daemon {
     #[command(subcommand)]
@@ -770,6 +787,11 @@ fn spawn_host(
     .arg(&cli.token);
 
   if !foreground {
+    // Only a background host remembers its workspaces: a foreground one ends
+    // with Ctrl-C, which means "unmount".
+    command
+      .arg("--registry")
+      .arg(gfs_mount::registry::default_path());
     let log_path = host_log_path(socket);
     if let Some(parent) = log_path.parent() {
       std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -885,6 +907,7 @@ fn do_mount(cli: &Cli, args: MountArgs) -> Result<()> {
     local_clone: args.local.clone(),
     writeback_cache: args.writeback_cache,
     prewarm: args.prewarm,
+    pin: None,
   };
   let response = call_host(
     &socket,
@@ -906,6 +929,97 @@ fn do_mount(cli: &Cli, args: MountArgs) -> Result<()> {
     if !status.success() {
       bail!("gfs-fuse exited with {status}");
     }
+  }
+  Ok(())
+}
+
+fn do_remount(cli: &Cli, named: &[PathBuf], timeout_seconds: u64) -> Result<()> {
+  use gfs_mount::registry::{self, Registry};
+
+  let gfs = |e: gfs_types::error::GfsError| anyhow::anyhow!("{}: {}", e.code.as_str(), e.message);
+  let index = Registry::new(registry::default_path());
+  let workspaces: Vec<PathBuf> = if named.is_empty() {
+    index.list().map_err(gfs)?
+  } else {
+    named
+      .iter()
+      .map(|w| std::path::absolute(w).unwrap_or_else(|_| w.clone()))
+      .collect()
+  };
+  if workspaces.is_empty() {
+    println!("no workspaces remembered in {}", index.path().display());
+    return Ok(());
+  }
+
+  let socket = cli
+    .host_socket
+    .clone()
+    .unwrap_or_else(gfs_mount::host::default_socket);
+  let mut host_started = false;
+  let mut failed = 0;
+  for workspace in &workspaces {
+    // One line per workspace: what happened, where, and why or to what.
+    let outcome = (|| -> Result<(&str, String)> {
+      if gfs_mount::control::is_live(&gfs_mount::state::workspace_control_socket(workspace)) {
+        return Ok(("live", "already mounted".to_owned()));
+      }
+      let Some(state) = registry::recorded(workspace).map_err(gfs)? else {
+        index.remove(workspace).map_err(gfs)?;
+        return Ok((
+          "forgotten",
+          "no mount.json: unmounted or removed".to_owned(),
+        ));
+      };
+      // A record from before the options were kept: what `gfs mount` would
+      // have defaulted to.
+      let fallback = gfs_mount::state::MountOptions {
+        cache_dir: default_cache_dir(),
+        cache_quota_bytes: 8 * 1024 * 1024 * 1024,
+        overlay_quota_bytes: if state.local_clone.is_some() {
+          LOCAL_OVERLAY_QUOTA
+        } else {
+          SERVER_OVERLAY_QUOTA
+        },
+        allow_other: false,
+        fuse_threads: None,
+        dispatch: Default::default(),
+        writeback_cache: false,
+        prewarm: false,
+      };
+      let mut request = registry::remount_request(&state, &fallback).map_err(gfs)?;
+      request.token = Some(cli.token.clone());
+      if !host_started {
+        ensure_host(cli, &socket, timeout_seconds)?;
+        host_started = true;
+      }
+      let response = call_host(
+        &socket,
+        &gfs_mount::control::HostRequest::CreateMount(Box::new(request)),
+      )?;
+      let gfs_mount::control::HostResponse::Mounted(report) = response else {
+        bail!("the host answered a mount request with something else");
+      };
+      let commit = report.commit.rsplit(':').next().unwrap_or_default();
+      Ok((
+        "mounted",
+        format!(
+          "{} {}",
+          commit.get(..12).unwrap_or(commit),
+          report.ref_name.as_deref().unwrap_or("(detached)")
+        ),
+      ))
+    })();
+    let (status, detail) = outcome.unwrap_or_else(|e| {
+      failed += 1;
+      ("failed", format!("{e:#}"))
+    });
+    println!("{status:<10} {}  {detail}", workspace.display());
+  }
+  if failed > 0 {
+    bail!(
+      "{failed} of {} workspaces did not remount",
+      workspaces.len()
+    );
   }
   Ok(())
 }
@@ -1441,6 +1555,13 @@ async fn main() -> Result<()> {
           },
         )
       })?;
+    }
+
+    Command::Remount {
+      workspaces,
+      timeout_seconds,
+    } => {
+      tokio::task::block_in_place(|| do_remount(&cli, workspaces, *timeout_seconds))?;
     }
 
     Command::Unmount {

@@ -540,6 +540,11 @@ pub struct MountRequest {
   /// background once the mount is up.
   #[serde(default)]
   pub prewarm: bool,
+  /// `gfs remount`: mount this commit, on this ref, instead of what the
+  /// selector resolves to now. The selector is still recorded, so a later
+  /// `gfs refresh` follows it.
+  #[serde(default)]
+  pub pin: Option<crate::state::RecordedPin>,
 }
 
 /// What the CLI asks the `gfs-fuse` process, as opposed to one workspace.

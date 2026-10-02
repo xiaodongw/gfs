@@ -84,6 +84,13 @@ struct Args {
   /// `opendir`/`releasedir` per directory. Off by default.
   #[arg(long, env = "GFS_ZERO_MESSAGE_OPENDIR")]
   zero_message_opendir: bool,
+
+  /// Remember every workspace mounted here in this file, so `gfs remount`
+  /// can bring them back after a reboot. Unset remembers nothing; `gfs`
+  /// passes the default (`$XDG_STATE_HOME/gfs/workspaces.json`) to the
+  /// background hosts it starts.
+  #[arg(long)]
+  registry: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -114,6 +121,7 @@ async fn main() -> Result<()> {
       ..FsConfig::default()
     },
     odb_residency_bytes: args.odb_residency_budget,
+    registry: args.registry,
   };
 
   let (host, listener) =

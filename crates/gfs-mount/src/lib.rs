@@ -51,6 +51,7 @@ pub mod odb;
 pub mod passthrough;
 pub mod prefetch;
 pub mod publish;
+pub mod registry;
 pub mod search;
 pub mod session;
 pub mod source;
