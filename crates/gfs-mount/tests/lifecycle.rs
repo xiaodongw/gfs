@@ -231,11 +231,17 @@ async fn switching_to_another_commit_changes_what_already_cached_paths_read() {
   };
   assert!(!report.unchanged, "v1.0 is not main");
 
+  // Everything immediately, with no sleep: the kernel was told. That
+  // includes `docs/guide.md`, which was looked up above and answered absent
+  // -- `docs` is a name at the root the kernel cached as missing, for
+  // `FsConfig::negative_ttl` (an hour) -- because a re-pin invalidates every
+  // name the mount answered as absent since the last one.
   let ws = job.workspace.clone();
   let after = on_fs(move || {
     (
       std::fs::read(ws.join("src/main.rs")).unwrap(),
       ws.join("src/new.rs").exists(),
+      std::fs::read(ws.join("docs/guide.md")).ok(),
     )
   })
   .await;
@@ -247,27 +253,10 @@ async fn switching_to_another_commit_changes_what_already_cached_paths_read() {
     !after.1,
     "a path the new pin does not have stopped resolving"
   );
-
-  // The one case that is *not* immediate. `docs/guide.md` was missed above, and
-  // a miss is cached with `FsConfig::negative_ttl` -- a negative dentry is not
-  // enumerable, so unlike a positive one it cannot be invalidated, only waited
-  // out. This asserts the window is real and bounded rather than pretending it
-  // is not there; `git switch` has no equivalent because it rewrites the tree
-  // through the kernel rather than underneath it.
-  let ws = job.workspace.clone();
-  let appeared = on_fs(move || {
-    for _ in 0..40 {
-      if ws.join("docs/guide.md").exists() {
-        return true;
-      }
-      std::thread::sleep(Duration::from_millis(100));
-    }
-    false
-  })
-  .await;
-  assert!(
-    appeared,
-    "a path the new pin adds becomes visible once the negative entry expires"
+  assert_eq!(
+    after.2.as_deref(),
+    Some(&b"guide\n"[..]),
+    "a path the new pin adds is visible as soon as the switch returns"
   );
 }
 

@@ -132,10 +132,11 @@ impl GitDirHandle {
 
 /// A stat snapshot of one passthrough entry, carried in its inode record.
 ///
-/// A snapshot, not the truth: `lookup` and `getattr` re-stat the real file,
-/// so the kernel's view is at most one attribute TTL old, and the TTL for
-/// this subtree is short ([`crate::fs::FsConfig::git_ttl`]) because the
-/// daemon mutates the shadowed state from behind the mount on a repin.
+/// A snapshot, not the truth: `lookup` and `getattr` re-stat the real file.
+/// The kernel keeps what they answered for [`crate::fs::FsConfig::git_ttl`],
+/// which is long because every write the daemon makes here from behind the
+/// mount invalidates the name it wrote; the state directory, which it writes
+/// without saying so, keeps [`crate::fs::FsConfig::git_state_ttl`].
 #[derive(Clone, Copy, Debug)]
 pub struct GitMeta {
   pub kind: fuser::FileType,
@@ -311,9 +312,21 @@ pub fn odb_rel(git_relative: &[u8]) -> Option<&[u8]> {
   git_relative.strip_prefix(b"gfs/objects/")
 }
 
-/// Whether an absent name under this git-relative directory may be cached
-/// long: true exactly on the object namespace, where m05c measured the probe
-/// storm and where nothing is ever created from behind the mount.
+/// Whether a git-relative path is the state directory `.git/gfs` or under
+/// it: the overlay, `mount.json`, and the projection. The daemon writes the
+/// overlay's files there behind the kernel on every journal commit, so this
+/// subtree keeps a short TTL (`FsConfig::git_state_ttl`).
+pub fn in_state_dir(git_relative: &[u8]) -> bool {
+  git_relative == STATE_SUBDIR.as_bytes()
+    || git_relative
+      .strip_prefix(STATE_SUBDIR.as_bytes())
+      .is_some_and(|rest| rest.starts_with(b"/"))
+}
+
+/// Whether an absent name under this git-relative directory takes
+/// `FsConfig::object_negative_ttl`: true exactly on the object namespace,
+/// where m05c measured the probe storm and where nothing is ever created
+/// from behind the mount.
 pub fn in_object_namespace(git_relative_dir: &[u8]) -> bool {
   git_relative_dir == b"objects"
     || git_relative_dir.starts_with(b"objects/")
@@ -504,10 +517,9 @@ mod tests {
   }
 
   #[test]
-  fn long_negative_ttls_cover_exactly_the_object_namespace() {
+  fn the_object_namespace_is_recognized_exactly() {
     // The m05c requirement: probes of absent loose objects and of the
-    // projection may be cached long; names a repin creates from behind the
-    // mount may not.
+    // projection take the object namespace's negative TTL.
     assert!(in_object_namespace(b"objects"));
     assert!(in_object_namespace(b"objects/ab"));
     assert!(in_object_namespace(b"gfs/objects"));

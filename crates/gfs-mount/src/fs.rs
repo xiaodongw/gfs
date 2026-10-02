@@ -77,7 +77,8 @@ use crate::trace::{Op, Span};
 use crate::inode::{InodeTable, Node, Record, ROOT_INO};
 use crate::listing::Listing;
 use crate::passthrough::{
-  errno_io, git_rel, in_object_namespace, odb_rel, GitMeta, GitPassthrough, OdbNode, GIT_DIR_NAME,
+  errno_io, git_rel, in_object_namespace, in_state_dir, odb_rel, GitMeta, GitPassthrough, OdbNode,
+  GIT_DIR_NAME,
 };
 use crate::source::SnapshotSource;
 
@@ -134,16 +135,38 @@ pub struct FsConfig {
   pub dispatch: Dispatch,
   /// How long the kernel may cache attributes and directory entries.
   pub ttl: Duration,
-  /// How long the kernel may cache the absence of a name.
-  pub negative_ttl: Duration,
-  /// How long the kernel may cache `.git` passthrough entries and attributes.
+  /// How long the kernel may cache the absence of a name, in the merged view
+  /// and in `.git` outside the object namespace and the state directory.
   ///
-  /// Short, and deliberately so: the daemon rewrites the shadowed state from
-  /// behind the mount on a repin (`HEAD`, refs, the index), so a long TTL
-  /// here would serve those files stale. m05c measured that the attribute TTL
-  /// is *not* the performance lever for the git subtree — negative dentries
-  /// are — so shortness costs nothing measured.
+  /// Long, for the reason EdenFS gives (`eden/fs/docs/Caching.md`): every
+  /// change to the namespace either goes through the kernel, which drops its
+  /// own negative dentry on a create, or is made by the daemon, which tells
+  /// the kernel. The daemon's changes are a re-pin (`gfs switch`, `gfs
+  /// refresh`, the re-pin after `gfs commit`) and its `.git` writes; no other
+  /// process can reach the shadowed state (ADR 0011). A re-pin invalidates
+  /// every name the merged view answered as absent since the last one
+  /// ([`Gfs::repin`]), and every `.git` name the daemon writes is
+  /// invalidated by the writer (`Mount::invalidate_git`). Phase 0 of
+  /// plans/20261001-1858-lessons-from-peer-systems.md measured the 1 s this
+  /// used to be: 4 252 negative lookups repeated by every warm `git status`
+  /// on universe.
+  pub negative_ttl: Duration,
+  /// How long the kernel may cache `.git` passthrough entries and attributes,
+  /// outside the state directory (see [`FsConfig::git_state_ttl`]).
+  ///
+  /// Long, on the same argument as [`FsConfig::negative_ttl`]: Git's own
+  /// writes go through the kernel, and every file the daemon writes behind it
+  /// -- the re-seed's `HEAD`, branch ref, `config`, `gfs/config`,
+  /// `packed-refs`, index, `gfs.json`, hooks and alternates, and the
+  /// HEAD-only switch's `HEAD`, ref and `config` -- is named by its writer
+  /// and invalidated, its generation bumped.
   pub git_ttl: Duration,
+  /// How long the kernel may cache entries, attributes and absences under
+  /// `.git/gfs/` outside the object projection: the overlay's journal and
+  /// content files, `mount.json`. Short, because the daemon writes there
+  /// continuously and invalidating every journal commit would cost more than
+  /// it saves; nothing on a hot path looks there.
+  pub git_state_ttl: Duration,
   /// How long the kernel may cache the absence of a name in the **object
   /// namespace**: `.git/objects/**` and the `.git/gfs/objects/**` projection.
   ///
@@ -250,12 +273,12 @@ impl Default for FsConfig {
       // memory the kernel is free to reclaim, and the benefit is the metadata
       // sweep that never reaches the network.
       ttl: Duration::from_secs(3600),
-      // Shorter than the positive TTL, and that asymmetry is deliberate: a
-      // negative entry against an immutable commit is permanent, but a negative
-      // entry the overlay could *create* is not, and the kernel invalidates on
-      // its own creates but not on another process's.
-      negative_ttl: Duration::from_secs(1),
-      git_ttl: Duration::from_secs(1),
+      // As long as the positive TTL: the daemon invalidates every name it
+      // changes behind the kernel (see the field docs), and everything else
+      // goes through the kernel.
+      negative_ttl: Duration::from_secs(3600),
+      git_ttl: Duration::from_secs(3600),
+      git_state_ttl: Duration::from_secs(1),
       // The m05c number: with 60 s every measured command lands within a few
       // ms of local disk on the worst-case repository.
       object_negative_ttl: Duration::from_secs(60),
@@ -573,6 +596,58 @@ const DEFERRED_CONTENT: usize = 4096;
 /// How often written rows are settled on a mount with no `release`.
 pub const SETTLE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Recorded absences past which the record is flushed: ~10 MB of names, 30
+/// times the 4 252 a warm `git status` on universe leaves.
+const NEGATIVE_NAMES_CAP: usize = 131_072;
+
+/// The merged view's negative dentries, by `(parent inode, name)`: what the
+/// kernel may be caching as absent for `negative_ttl`. A negative dentry is
+/// not otherwise enumerable, and a re-pin can make any of them present.
+/// `epoch` counts re-pins, so a lookup that raced one is not cached.
+#[derive(Default)]
+struct NegativeNames {
+  epoch: u64,
+  names: HashSet<(u64, Box<[u8]>)>,
+}
+
+/// Tell the kernel to drop each entry: the dentry (positive or negative),
+/// then the inode's attributes and pages when there is one. Blocking, and
+/// never on a FUSE thread: `FUSE_NOTIFY_INVAL_ENTRY` waits for the kernel to
+/// finish with the dentry, which may need this filesystem to answer first.
+///
+/// On eight threads past 10 000 entries: each notification is a synchronous
+/// round trip into the kernel (~1.5 µs), and after a stock checkout a re-pin
+/// sends 560k of them (2.3 s on one thread on universe). Failures are
+/// dropped: `ENOENT` means the kernel had already forgotten the name, which
+/// is the outcome being asked for.
+pub(crate) fn send_invalidations(
+  notifier: &fuser::Notifier,
+  entries: Vec<crate::inode::StaleEntry>,
+) {
+  let count = entries.len();
+  if count == 0 {
+    return;
+  }
+  let threads = if count < 10_000 { 1 } else { 8 };
+  let chunk = count.div_ceil(threads).max(1);
+  std::thread::scope(|scope| {
+    for part in entries.chunks(chunk) {
+      let notifier = notifier.clone();
+      scope.spawn(move || {
+        for entry in part {
+          // The dentry first, then the inode's pages: with `KEEP_CACHE` and
+          // `CACHE_DIR` the kernel may hold the old bytes or listing under an
+          // inode number the same path keeps.
+          let _ = notifier.inval_entry(INodeNo(entry.parent), OsStr::from_bytes(&entry.name));
+          if let Some(ino) = entry.ino {
+            let _ = notifier.inval_inode(INodeNo(ino), 0, 0);
+          }
+        }
+      });
+    }
+  });
+}
+
 /// What a cached unopened descriptor reads: an overlay content file, or the
 /// real `.git` file at the inode's path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -844,10 +919,13 @@ pub struct Gfs {
   dirs: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<DirState>>>>,
   files: Mutex<HashMap<u64, Arc<FileState>>>,
   next_handle: AtomicU64,
-  /// When a name in the merged view was last answered as absent. The kernel
-  /// keeps that answer for `negative_ttl` and a re-pin has no record of the
-  /// name to invalidate, so [`Gfs::outlast_negative_entries`] waits it out.
-  last_negative: Mutex<Option<std::time::Instant>>,
+  /// Every name the merged view answered as absent since the last re-pin:
+  /// the negative dentries a re-pin must invalidate, since nothing else
+  /// records them. See [`NegativeNames`].
+  negatives: Mutex<NegativeNames>,
+  /// The connection's notifier, once the session exists: how a full
+  /// [`NegativeNames`] is flushed without waiting for a re-pin.
+  notifier: std::sync::OnceLock<fuser::Notifier>,
   /// Shared rather than owned: a prefetch runs after the call that triggered it
   /// has returned, and what it fetched still belongs in this mount's counters.
   stats: Arc<Mutex<FsStats>>,
@@ -921,7 +999,8 @@ impl Gfs {
       dirs: Mutex::new(HashMap::new()),
       files: Mutex::new(HashMap::new()),
       next_handle: AtomicU64::new(1),
-      last_negative: Mutex::new(None),
+      negatives: Mutex::new(NegativeNames::default()),
+      notifier: std::sync::OnceLock::new(),
       stats: Arc::new(Mutex::new(FsStats::default())),
       budget: Arc::new(budget),
       passthrough: AtomicU8::new(PASSTHROUGH_UNAVAILABLE),
@@ -1176,23 +1255,87 @@ impl Gfs {
     self.reap_released();
   }
 
-  /// The daemon rewrote a regular file under the mount without going through
-  /// the kernel. Returns the entry to invalidate, with the record now on a
-  /// new generation so the kernel replaces the inode rather than trusting
-  /// the size it cached (writeback cache, see `Record::generation`).
-  pub fn rewrote_behind_kernel(&self, path: &BytePath) -> Option<crate::inode::StaleEntry> {
+  /// The daemon created, rewrote or removed `path` under the mount without
+  /// going through the kernel. Returns the entry to invalidate -- whether the
+  /// kernel holds the name as present or as absent -- with a held regular
+  /// file's record on a new generation, so the kernel replaces the inode
+  /// rather than trusting the size it cached (writeback cache, see
+  /// `Record::generation`).
+  pub fn behind_kernel(&self, path: &BytePath) -> Option<crate::inode::StaleEntry> {
     let stale = self
       .inodes
       .lock()
       .expect("inode table")
-      .rewritten_behind_kernel(path)?;
+      .behind_kernel(path)?;
     // A cached descriptor may hold the file the rewrite replaced.
-    self
-      .unopened
-      .lock()
-      .expect("unopened descriptors")
-      .remove(stale.ino);
+    if let Some(ino) = stale.ino {
+      self
+        .unopened
+        .lock()
+        .expect("unopened descriptors")
+        .remove(ino);
+    }
     Some(stale)
+  }
+
+  /// Hand the filesystem the connection's notifier, once the session exists.
+  pub fn set_notifier(&self, notifier: fuser::Notifier) {
+    let _ = self.notifier.set(notifier);
+  }
+
+  /// The epoch a merged-view lookup resolves under: read *before* the
+  /// lookup reads the pin, so an absence resolved against a commit a re-pin
+  /// has since replaced is never cached (see [`Gfs::negative_ttl_for`]).
+  fn negative_epoch(&self) -> u64 {
+    self.negatives.lock().expect("negative names").epoch
+  }
+
+  /// The TTL for a merged-view absence of `name` under `parent`, resolved
+  /// in `epoch`: the long one, with the name recorded for the next re-pin to
+  /// invalidate, unless a re-pin started since the lookup began -- then
+  /// zero, because the re-pin's invalidation may already have run and the
+  /// answer may describe the old commit.
+  ///
+  /// Recorded before the reply is sent, which is what makes the race with a
+  /// re-pin's invalidation safe: the kernel holds the parent directory's
+  /// lock across a lookup until it has the reply, and
+  /// `FUSE_NOTIFY_INVAL_ENTRY` takes the same lock, so an invalidation of a
+  /// recorded name always lands after the dentry it targets exists.
+  fn negative_ttl_for(&self, epoch: u64, parent: u64, name: &[u8]) -> Duration {
+    let flushed = {
+      let mut negatives = self.negatives.lock().expect("negative names");
+      if negatives.epoch != epoch {
+        return Duration::ZERO;
+      }
+      let full = negatives.names.len() >= NEGATIVE_NAMES_CAP;
+      let flushed = full.then(|| std::mem::take(&mut negatives.names));
+      negatives.names.insert((parent, name.into()));
+      flushed
+    };
+    if let Some(names) = flushed {
+      // Bounded memory: past the cap, every recorded absence is invalidated
+      // now (the kernel re-asks each once) and the record starts over. Off
+      // the FUSE threads, as every invalidation must be.
+      match self.notifier.get().cloned() {
+        Some(notifier) => {
+          let entries = names
+            .into_iter()
+            .map(|(parent, name)| crate::inode::StaleEntry {
+              parent,
+              name: name.into_vec(),
+              ino: None,
+            })
+            .collect();
+          std::thread::Builder::new()
+            .name("gfs-negative-flush".to_owned())
+            .spawn(move || send_invalidations(&notifier, entries))
+            .ok();
+        }
+        // No session: nothing can be holding these.
+        None => {}
+      }
+    }
+    self.config.negative_ttl
   }
 
   /// Whether the kernel is serving opens from backing files on this mount.
@@ -1209,9 +1352,11 @@ impl Gfs {
   ///
   /// This is `gfs switch`, and the shape is the one `git switch` has: the
   /// working tree a job is standing in changes underneath it, and the path it is
-  /// standing in does not. Returns the paths whose kernel dentries the caller
-  /// must now invalidate — see [`InodeTable::repin`] for why the caller does
-  /// that rather than this.
+  /// standing in does not. Returns the kernel dentries the caller must now
+  /// invalidate: every name the kernel may hold, and every name the merged
+  /// view answered as absent since the last re-pin (the new commit may have
+  /// it) -- see [`InodeTable::repin`] for why the caller does that rather
+  /// than this.
   ///
   /// Open descriptors are deliberately untouched. A `FileState` holds an open
   /// handle on a materialized cache file or an overlay content file, so a
@@ -1239,13 +1384,31 @@ impl Gfs {
     };
     // The inode table first, and under both locks, so no lookup can resolve
     // against the new commit and then be recorded against the old root.
-    let stale = {
+    let mut stale = {
       let mut inodes = self.inodes.lock().expect("inode table");
       let mut slot = self.pinned.write().expect("pinned commit");
       inodes.seed(&pinned.overlay.entries());
       *slot = Arc::new(pinned);
       inodes.repin(root)
     };
+    // Every absence the kernel may cache, taken *after* the swap: a lookup
+    // that resolved against the old commit either recorded its name before
+    // this (and it is invalidated with the rest) or finds the epoch moved
+    // and is not cached at all.
+    let negatives = {
+      let mut negatives = self.negatives.lock().expect("negative names");
+      negatives.epoch += 1;
+      std::mem::take(&mut negatives.names)
+    };
+    stale.extend(
+      negatives
+        .into_iter()
+        .map(|(parent, name)| crate::inode::StaleEntry {
+          parent,
+          name: name.into_vec(),
+          ino: None,
+        }),
+    );
     // The re-seed replaced `.git` files behind every cached descriptor, and
     // the rebind released the content no carried row keeps.
     self.unopened.lock().expect("unopened descriptors").clear();
@@ -1255,21 +1418,6 @@ impl Gfs {
 
   pub fn stats(&self) -> FsStats {
     *self.stats.lock().expect("fs stats")
-  }
-
-  /// Wait until every negative entry the kernel may hold from before a
-  /// re-pin has expired. A name absent in the old commit and present in the
-  /// new one would otherwise stay invisible for up to `negative_ttl` -- long
-  /// enough for a `git status` right after `gfs switch` to miss a directory
-  /// and, with fsmonitor trusting the index, say nothing about it. Called
-  /// after the swap, so a miss answered during it is covered too.
-  pub async fn outlast_negative_entries(&self) {
-    let last = *self.last_negative.lock().expect("last negative");
-    if let Some(remaining) =
-      last.and_then(|at| self.config.negative_ttl.checked_sub(at.elapsed()))
-    {
-      tokio::time::sleep(remaining).await;
-    }
   }
 
   /// What the hydration budget has admitted and refused.
@@ -1596,11 +1744,26 @@ impl Gfs {
   fn git_negative_ttl(&self, parent_rel: &[u8]) -> Duration {
     if in_object_namespace(parent_rel) {
       self.config.object_negative_ttl
+    } else if in_state_dir(parent_rel) {
+      // The overlay's journal sidecars and content files come and go behind
+      // the kernel with every commit; nobody probes for them.
+      self.config.git_state_ttl
     } else {
-      // A repin creates names under `.git` (refs, the overlay's journal
-      // sidecars) from behind the mount, which the kernel cannot see — so
-      // absences outside the object namespace expire on the short TTL.
+      // Every name the daemon creates here is invalidated by its writer
+      // (`Mount::invalidate_git`); everything else is Git's, through the
+      // kernel.
       self.config.negative_ttl
+    }
+  }
+
+  /// The TTL for a `.git` entry and its attributes: short in the state
+  /// directory, which the daemon writes behind the kernel without saying so,
+  /// long everywhere else, where every daemon write is invalidated.
+  fn git_ttl(&self, path: &BytePath) -> Duration {
+    if git_rel(path).is_some_and(in_state_dir) {
+      self.config.git_state_ttl
+    } else {
+      self.config.git_ttl
     }
   }
 
@@ -3026,7 +3189,7 @@ impl Filesystem for GfsFilesystem {
               .expect("inode table")
               .insert_lookup(path, node);
             fs.bump(|s| s.lookups += 1);
-            reply.entry(&fs.config.git_ttl, &fs.attr(&record), generation(&record));
+            reply.entry(&fs.git_ttl(&record.path), &fs.attr(&record), generation(&record));
           }
           Ok(None) => {
             fs.bump(|s| s.negative_lookups += 1);
@@ -3048,6 +3211,7 @@ impl Filesystem for GfsFilesystem {
         return;
       }
 
+      let epoch = fs.negative_epoch();
       match fs.lookup_child(&parent, &name).await {
         Ok(Some(node)) => {
           let path = match &node {
@@ -3066,13 +3230,14 @@ impl Filesystem for GfsFilesystem {
         Ok(None) => {
           fs.bump(|s| s.negative_lookups += 1);
           span.negative();
-          *fs.last_negative.lock().expect("last negative") = Some(std::time::Instant::now());
           // A negative entry with a TTL, which is what an immutable commit
           // permits: the kernel stops asking. Signalled by inode zero, the
           // low-level FUSE convention -- `reply.error(ENOENT)` would be correct
           // but would force an upcall for every repeated miss, and a compiler
-          // searching an include path produces thousands of them.
-          reply.entry(&fs.config.negative_ttl, &negative_attr(), GENERATION);
+          // searching an include path produces thousands of them. Recorded,
+          // so the next re-pin can take it back.
+          let ttl = fs.negative_ttl_for(epoch, parent.ino, &name);
+          reply.entry(&ttl, &negative_attr(), GENERATION);
         }
         Err(e) => {
           fs.bump(|s| s.errors += 1);
@@ -3139,7 +3304,7 @@ impl Filesystem for GfsFilesystem {
                 table.get(record.ino).cloned()
               };
               match refreshed {
-                Some(record) => reply.attr(&fs.config.git_ttl, &fs.attr(&record)),
+                Some(record) => reply.attr(&fs.git_ttl(&record.path), &fs.attr(&record)),
                 None => reply.error(Errno::ESTALE),
               }
             }
@@ -3424,7 +3589,7 @@ impl Filesystem for GfsFilesystem {
             );
             fs.bump(|s| s.lookups += 1);
             reply.created(
-              &fs.config.git_ttl,
+              &fs.git_ttl(&record.path),
               &attr,
               generation(&record),
               FileHandle(0),
@@ -3452,7 +3617,7 @@ impl Filesystem for GfsFilesystem {
               s.opens += 1;
             });
             reply.created(
-              &fs.config.git_ttl,
+              &fs.git_ttl(&record.path),
               &attr,
               generation(&record),
               FileHandle(handle),
@@ -4231,10 +4396,9 @@ impl Filesystem for GfsFilesystem {
           .expect("inode table")
           .insert_readdirplus(path, child.node());
         let attr = fs.attr(&record);
-        // Passthrough entries take the short TTL for the reason lookup does:
-        // the daemon rewrites the shadowed state from behind the mount.
+        // Passthrough entries take the TTL lookup gives them.
         let ttl = if record.node.is_git() {
-          fs.config.git_ttl
+          fs.git_ttl(&record.path)
         } else {
           fs.config.ttl
         };
@@ -4426,7 +4590,7 @@ impl Filesystem for GfsFilesystem {
               table.get(record.ino).cloned()
             };
             match refreshed {
-              Some(record) => reply.attr(&fs.config.git_ttl, &fs.attr(&record)),
+              Some(record) => reply.attr(&fs.git_ttl(&record.path), &fs.attr(&record)),
               None => reply.error(Errno::ESTALE),
             }
           }
@@ -4537,7 +4701,7 @@ impl Filesystem for GfsFilesystem {
           .git_mutate_entry(&path, |real| std::fs::create_dir(real))
           .await
         {
-          Ok(record) => reply.entry(&fs.config.git_ttl, &fs.attr(&record), generation(&record)),
+          Ok(record) => reply.entry(&fs.git_ttl(&record.path), &fs.attr(&record), generation(&record)),
           Err(errno) => {
             fs.bump(|s| s.errors += 1);
             reply.error(errno)
@@ -4604,7 +4768,7 @@ impl Filesystem for GfsFilesystem {
           .git_mutate_entry(&path, move |real| std::os::unix::fs::symlink(&target, real))
           .await
         {
-          Ok(record) => reply.entry(&fs.config.git_ttl, &fs.attr(&record), generation(&record)),
+          Ok(record) => reply.entry(&fs.git_ttl(&record.path), &fs.attr(&record), generation(&record)),
           Err(errno) => {
             fs.bump(|s| s.errors += 1);
             reply.error(errno)
@@ -4734,7 +4898,7 @@ impl Filesystem for GfsFilesystem {
         })
         .await
       {
-        Ok(record) => reply.entry(&fs.config.git_ttl, &fs.attr(&record), generation(&record)),
+        Ok(record) => reply.entry(&fs.git_ttl(&record.path), &fs.attr(&record), generation(&record)),
         Err(errno) => {
           fs.bump(|s| s.errors += 1);
           reply.error(errno)

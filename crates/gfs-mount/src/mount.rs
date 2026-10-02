@@ -45,13 +45,13 @@
 //!   through the client. This costs nothing and needs no lease, which is why the
 //!   old generation's lease can be released as soon as the swap is done.
 //! * the kernel is **told** what changed, rather than left to time out. Every
-//!   dentry the mount handed out is invalidated after the swap, so the next
+//!   dentry the mount handed out, every name it answered as absent, and every
+//!   `.git` file the re-seed wrote is invalidated after the swap, so the next
 //!   access re-resolves against the new commit.
 //!
 //! What is genuinely given up: a job whose working directory exists on the old
-//! commit and not on the new one gets `ENOENT` afterwards, and for up to
-//! `negative_ttl` a path that the new commit adds may still read as absent. Both
-//! are what `git switch` does.
+//! commit and not on the new one gets `ENOENT` afterwards, which is what `git
+//! switch` does.
 //!
 //! # Failure surfaces, it does not accumulate
 //!
@@ -588,6 +588,7 @@ impl Mount {
       &mountpoint,
       &config.mount,
     )?;
+    fs.set_notifier(session.notifier());
     publisher.publish()?;
 
     let mount = Arc::new(Mount {
@@ -685,41 +686,46 @@ impl Mount {
     drop(current);
     // `mount.json` is a regular file inside the passthrough `.git` tree, and
     // this rewrote it behind the kernel; a kernel that has it cached must see
-    // a new inode, not the old size (writeback cache).
-    self.rewrote_git_file(&format!(
-      "{}/mount.json",
-      crate::passthrough::STATE_SUBDIR
-    ));
+    // a new inode, not the old size (writeback cache). Not awaited: the state
+    // directory keeps a short TTL anyway, and nothing waits on this file.
+    let stale = self.git_entries([format!("{}/mount.json", crate::passthrough::STATE_SUBDIR)]);
+    if let (Some(notifier), Ok(handle)) = (self.notifier(), tokio::runtime::Handle::try_current()) {
+      handle.spawn_blocking(move || crate::fs::send_invalidations(&notifier, stale));
+    }
     Ok(())
   }
 
-  /// A `.git` file the daemon rewrote behind the kernel: the kernel must
-  /// drop the name and the pages it holds for it. Under zero-message open
-  /// every file is opened with `KEEP_CACHE`, so without this a same-sized
-  /// rewrite (`HEAD` naming a branch of the same length) would be read stale.
-  fn rewrote_git_file(&self, git_relative: &str) {
-    let path = gfs_types::BytePath::new(format!(
-      "{}/{git_relative}",
-      crate::passthrough::GIT_DIR_NAME,
-    ));
-    if let Some(stale) = self.fs.rewrote_behind_kernel(&path) {
-      let notifier = {
-        let session = self.session.lock().expect("fuse session");
-        session.as_ref().map(|s| s.notifier())
-      };
-      if let Some(notifier) = notifier {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-          handle.spawn_blocking(move || {
-            use std::os::unix::ffi::OsStrExt;
-            let _ = notifier.inval_entry(
-              fuser::INodeNo(stale.parent),
-              std::ffi::OsStr::from_bytes(&stale.name),
-            );
-            let _ = notifier.inval_inode(fuser::INodeNo(stale.ino), 0, 0);
-          });
-        }
-      }
-    }
+  fn notifier(&self) -> Option<fuser::Notifier> {
+    let session = self.session.lock().expect("fuse session");
+    session.as_ref().map(|s| s.notifier())
+  }
+
+  /// The kernel entries for `.git` paths (relative to it) the daemon
+  /// created, rewrote or removed behind the kernel. A held regular file
+  /// moves to a new generation; see [`Gfs::behind_kernel`].
+  fn git_entries(
+    &self,
+    git_relative: impl IntoIterator<Item = String>,
+  ) -> Vec<crate::inode::StaleEntry> {
+    git_relative
+      .into_iter()
+      .filter_map(|rel| {
+        let path = gfs_types::BytePath::new(format!("{}/{rel}", crate::passthrough::GIT_DIR_NAME));
+        self.fs.behind_kernel(&path)
+      })
+      .collect()
+  }
+
+  /// Tell the kernel about `.git` paths the daemon wrote behind it, and wait
+  /// until it has been told: the name, present or absent, and the pages.
+  /// This is what lets `.git` keep `FsConfig::git_ttl` (an hour) when the
+  /// daemon moves `HEAD` or a branch: without it a same-sized rewrite (`HEAD`
+  /// naming a branch of the same length) would be read stale under
+  /// `KEEP_CACHE`, and a ref Git had probed for and found absent would stay
+  /// absent.
+  async fn invalidate_git(&self, git_relative: impl IntoIterator<Item = String>) {
+    let stale = self.git_entries(git_relative);
+    self.invalidate(stale).await;
   }
 
   pub fn health(&self) -> LeaseHealth {
@@ -977,7 +983,7 @@ impl Mount {
     let resolved_at = started.elapsed();
     let index = resolved.pin.client.commit_index(&commit).await?;
     let indexed_at = started.elapsed();
-    crate::gitdir::seed_git_dir(&crate::gitdir::SeedSpec {
+    let seeded = crate::gitdir::seed_git_dir(&crate::gitdir::SeedSpec {
       git_dir: &git_dir_path,
       facts: &resolved.facts,
       index: Some(&index),
@@ -1004,7 +1010,7 @@ impl Mount {
       .map_err(crate::fs::overlay_as_service_error)?;
 
     let seeded_at = started.elapsed();
-    let stale = self.fs.repin(
+    let mut stale = self.fs.repin(
       Arc::clone(&resolved.pin.client),
       Arc::clone(&self.overlay),
       resolved.pin.snapshot_time,
@@ -1016,10 +1022,12 @@ impl Mount {
     };
 
     let swapped_at = started.elapsed();
+    // The re-seed's writes, which may be names the kernel holds as absent (a
+    // new branch's ref); the rest of `.git` the kernel holds is in `stale`.
+    stale.extend(self.git_entries(seeded));
     let invalidated = stale.len();
     self.invalidate(stale).await;
     let invalidated_at = started.elapsed();
-    self.fs.outlast_negative_entries().await;
     self.persist()?;
     superseded.release().await;
     let ms = |d: Duration| d.as_millis() as u64;
@@ -1044,7 +1052,8 @@ impl Mount {
     })
   }
 
-  /// Tell the kernel to forget every name the old commit answered for.
+  /// Tell the kernel to forget every name the old commit answered for, as
+  /// present or as absent, and every `.git` name the daemon wrote.
   ///
   /// Runs on a blocking worker and never on a FUSE session thread.
   /// `FUSE_NOTIFY_INVAL_ENTRY` blocks until the kernel has finished with the
@@ -1054,49 +1063,19 @@ impl Mount {
   ///
   /// Individual failures are dropped rather than propagated. `ENOENT` is the
   /// common one and means the kernel had already forgotten the entry, which is
-  /// the outcome being asked for; the rest would each, at worst, leave one name
-  /// to expire on its TTL, and none is a reason to fail a switch that has
+  /// the outcome being asked for; none is a reason to fail a switch that has
   /// already happened.
   async fn invalidate(&self, entries: Vec<crate::inode::StaleEntry>) {
     if entries.is_empty() {
       return;
     }
-    let notifier = {
-      let session = self.session.lock().expect("fuse session");
-      session.as_ref().map(|s| s.notifier())
-    };
-    let Some(notifier) = notifier else {
+    let Some(notifier) = self.notifier() else {
       return;
     };
     let count = entries.len();
-    let _ = tokio::task::spawn_blocking(move || {
-      use std::os::unix::ffi::OsStrExt;
-      // On several threads: each notification is a synchronous round trip
-      // into the kernel, and after a stock checkout a re-pin sends 560k of
-      // them (2.3 s on one thread on universe).
-      let threads = if count < 10_000 { 1 } else { 8 };
-      let chunk = count.div_ceil(threads).max(1);
-      std::thread::scope(|scope| {
-        for part in entries.chunks(chunk) {
-          let notifier = notifier.clone();
-          scope.spawn(move || {
-            for entry in part {
-              // The dentry first, then the inode's pages: with `KEEP_CACHE`
-              // and `CACHE_DIR` the kernel may hold the old commit's bytes or
-              // listing under an inode number the same path keeps across the
-              // re-pin.
-              let _ = notifier.inval_entry(
-                fuser::INodeNo(entry.parent),
-                std::ffi::OsStr::from_bytes(&entry.name),
-              );
-              let _ = notifier.inval_inode(fuser::INodeNo(entry.ino), 0, 0);
-            }
-          });
-        }
-      });
-    })
-    .await;
-    tracing::debug!(entries = count, "invalidated cached names after a re-pin");
+    let _ =
+      tokio::task::spawn_blocking(move || crate::fs::send_invalidations(&notifier, entries)).await;
+    tracing::debug!(entries = count, "invalidated cached names");
   }
 
   /// Re-point this view at another revision, and remember it.
@@ -1227,13 +1206,16 @@ impl Mount {
     };
     let pinned_hex = pinned.to_hex();
 
+    // Every `.git` path this switch writes before or without a re-pin, for
+    // the kernel to be told about before it returns.
+    let mut wrote = Vec::new();
     if head.as_deref() == Some(commit.as_str()) {
       // Only `HEAD` moves.
       if create_ref {
-        write_branch_ref(&git_dir, target, &commit)?;
+        write_branch_ref(&git_dir, target, &commit, &mut wrote)?;
       }
       if let (Some(branch), Some(upstream)) = (&branch, &upstream) {
-        add_branch_upstream(&git_dir, branch, upstream)?;
+        add_branch_upstream(&git_dir, branch, upstream, &mut wrote)?;
       }
       let head_line = match &branch {
         Some(branch) => format!("ref: refs/heads/{branch}\n"),
@@ -1241,13 +1223,8 @@ impl Mount {
       };
       std::fs::write(git_dir.join("HEAD"), head_line)
         .map_err(|e| GfsError::internal(format!("writing HEAD: {e}")))?;
-      self.rewrote_git_file("HEAD");
-      if create_ref {
-        self.rewrote_git_file(&format!("refs/heads/{target}"));
-      }
-      if upstream.is_some() {
-        self.rewrote_git_file("config");
-      }
+      wrote.push("HEAD".to_owned());
+      self.invalidate_git(wrote).await;
       *self.work_branch.lock().expect("work branch") = branch.clone();
       self.current.lock().expect("current pin").ref_name =
         branch.as_ref().map(|b| format!("refs/heads/{b}"));
@@ -1289,10 +1266,10 @@ impl Mount {
       .plan_carry(&local, &pinned, &head, &target_oid, target)
       .await?;
     if create_ref {
-      write_branch_ref(&git_dir, target, &commit)?;
+      write_branch_ref(&git_dir, target, &commit, &mut wrote)?;
     }
     if let (Some(branch), Some(upstream), false) = (&branch, &upstream, track) {
-      add_branch_upstream(&git_dir, branch, upstream)?;
+      add_branch_upstream(&git_dir, branch, upstream, &mut wrote)?;
     }
     let previous = (
       self.selector.lock().expect("selector").clone(),
@@ -1309,6 +1286,9 @@ impl Mount {
         let _ = std::fs::remove_file(git_dir.join("refs/heads").join(target));
       }
     }
+    // What was written ahead of the re-pin (the re-seed may not rewrite an
+    // unchanged `config`), and what the failure path removed.
+    self.invalidate_git(wrote).await;
     repinned
   }
 
@@ -3206,13 +3186,21 @@ fn workspace_ref(git_dir: &std::path::Path, refname: &str) -> Option<String> {
   })
 }
 
-fn write_branch_ref(git_dir: &std::path::Path, name: &str, commit: &str) -> Result<(), GfsError> {
-  let path = git_dir.join("refs/heads").join(name);
-  let io = |e: std::io::Error| GfsError::internal(format!("writing refs/heads/{name}: {e}"));
-  if let Some(parent) = path.parent() {
-    std::fs::create_dir_all(parent).map_err(io)?;
-  }
-  std::fs::write(&path, format!("{commit}\n")).map_err(io)
+/// Write `refs/heads/<name>`, recording it and any directory it created in
+/// `wrote` (relative to the git dir) for the kernel to be told.
+fn write_branch_ref(
+  git_dir: &std::path::Path,
+  name: &str,
+  commit: &str,
+  wrote: &mut Vec<String>,
+) -> Result<(), GfsError> {
+  let rel = format!("refs/heads/{name}");
+  let io = |e: std::io::Error| GfsError::internal(format!("writing {rel}: {e}"));
+  let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+  crate::gitdir::create_dirs(git_dir, parent, wrote).map_err(io)?;
+  std::fs::write(git_dir.join(&rel), format!("{commit}\n")).map_err(io)?;
+  wrote.push(rel.clone());
+  Ok(())
 }
 
 /// `branch.<branch>` tracking `upstream`, in the user's `.git/config` where
@@ -3221,6 +3209,7 @@ fn add_branch_upstream(
   git_dir: &std::path::Path,
   branch: &str,
   upstream: &crate::gitdir::Upstream,
+  wrote: &mut Vec<String>,
 ) -> Result<(), GfsError> {
   let path = git_dir.join("config");
   let io = |e: std::io::Error| GfsError::internal(format!("updating .git/config: {e}"));
@@ -3229,6 +3218,7 @@ fn add_branch_upstream(
   crate::gitdir::add_upstream(&mut config, branch, upstream);
   if config.len() != before {
     std::fs::write(&path, config).map_err(io)?;
+    wrote.push("config".to_owned());
   }
   Ok(())
 }

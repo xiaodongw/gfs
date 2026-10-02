@@ -79,7 +79,12 @@ and names the dentry to invalidate.
   through a path that calls `rewrote_behind_kernel`. The overlay journal
   under `.git/gfs/` is exempt because it is daemon-private: nothing reads
   it through the mount, and a tool that does will see the size the kernel
-  cached at its first `stat`.
+  cached at its first `stat`. *(2026-10-01: the rule now covers names, not
+  only files the kernel holds. Every writer reports the paths it created,
+  rewrote or removed, and `Gfs::behind_kernel` bumps a held file's
+  generation and invalidates the name whether the kernel holds it as
+  present or absent. That is what lets `.git` outside `.git/gfs/` keep
+  `git_ttl` for an hour; `.git/gfs/` keeps a 1 s `git_state_ttl`.)*
 - **mtime and ctime flushed by the kernel** arrive as `setattr` calls with
   `FATTR_MTIME | FATTR_CTIME`. The overlay stores the mtime and assigns its
   own ctime; after the inode is evicted Git sees a ctime it did not record

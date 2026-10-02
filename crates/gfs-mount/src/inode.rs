@@ -145,14 +145,25 @@ fn content_of(node: &Node) -> Option<u64> {
   }
 }
 
-/// A kernel-cached name a re-pin has moved out from under: the dentry to drop
-/// (`parent` + `name`) and the inode whose cached pages -- file content, or a
-/// directory listing -- may no longer describe what the path holds.
+/// A kernel-cached name the daemon changed from behind the kernel: the dentry
+/// to drop (`parent` + `name`, positive or negative) and, when the kernel may
+/// hold an inode for it, the inode whose cached attributes and pages -- file
+/// content, or a directory listing -- may no longer describe what the path
+/// holds. A name the kernel only knows as absent has no inode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaleEntry {
   pub parent: u64,
   pub name: Vec<u8>,
-  pub ino: u64,
+  pub ino: Option<u64>,
+}
+
+/// `parent/name` split at the last slash; the parent of a top-level name is
+/// the root's empty path.
+fn split_parent(path: &[u8]) -> (&[u8], &[u8]) {
+  match path.iter().rposition(|b| *b == b'/') {
+    Some(slash) => (&path[..slash], &path[slash + 1..]),
+    None => (&path[..0], path),
+  }
 }
 
 impl InodeTable {
@@ -479,11 +490,7 @@ impl InodeTable {
     paths
       .into_iter()
       .filter_map(|(ino, path)| {
-        let bytes = path.as_bytes();
-        let (parent, name) = match bytes.iter().rposition(|b| *b == b'/') {
-          Some(slash) => (&bytes[..slash], &bytes[slash + 1..]),
-          None => (&bytes[..0], bytes),
-        };
+        let (parent, name) = split_parent(path.as_bytes());
         if name.is_empty() {
           return None;
         }
@@ -494,28 +501,34 @@ impl InodeTable {
         Some(StaleEntry {
           parent: parent_ino,
           name: name.to_vec(),
-          ino,
+          ino: Some(ino),
         })
       })
       .collect()
   }
 
-  /// A regular file the daemon rewrote behind the kernel outside a re-pin:
-  /// bump its generation and name the dentry to drop, if the kernel has it.
-  pub fn rewritten_behind_kernel(&mut self, path: &BytePath) -> Option<StaleEntry> {
-    let ino = *self.by_path.get(path.as_bytes())?;
-    let record = self.records.get_mut(&ino)?;
-    if !record.node.is_regular_file() {
+  /// A name the daemon created, rewrote or removed behind the kernel: the
+  /// dentry to drop, whether the kernel holds it as present or as absent. A
+  /// regular file the kernel holds moves to a new generation, so the kernel
+  /// replaces the inode rather than trusting the size it cached (writeback
+  /// cache). `None` when the kernel cannot hold the name at all: a dentry
+  /// is only ever made by a lookup through its parent, which numbers it.
+  pub fn behind_kernel(&mut self, path: &BytePath) -> Option<StaleEntry> {
+    let (parent, name) = split_parent(path.as_bytes());
+    if name.is_empty() {
       return None;
     }
-    record.generation += 1;
-    let bytes = path.as_bytes();
-    let slash = bytes.iter().rposition(|b| *b == b'/');
-    let (parent, name) = match slash {
-      Some(slash) => (&bytes[..slash], &bytes[slash + 1..]),
-      None => (&bytes[..0], bytes),
-    };
     let parent = *self.by_path.get(parent)?;
+    let ino = self.by_path.get(path.as_bytes()).copied();
+    let ino = match ino.and_then(|ino| self.records.get_mut(&ino)) {
+      Some(record) => {
+        if record.node.is_regular_file() {
+          record.generation += 1;
+        }
+        Some(record.ino)
+      }
+      None => None,
+    };
     Some(StaleEntry {
       parent,
       name: name.to_vec(),

@@ -174,6 +174,19 @@ across `opendir` calls (`FOPEN_CACHE_DIR`), and `close` sends no `flush`.
 A warm re-read is a page-cache hit with no request; a second walk of the tree
 asks only to open and release each directory.
 
+Entries, attributes and absences are cached for an hour (`FsConfig::ttl`,
+`negative_ttl`, `git_ttl`), in the merged view and in `.git`, by EdenFS's
+rule: what changes through the kernel the kernel tracks itself, and the
+daemon tells it about everything it changes behind it. No other process
+can reach the shadowed `.git` (ADR 0011).
+
+| the daemon changes, behind the kernel | the kernel is told |
+| --- | --- |
+| the base, at a re-pin (`gfs switch`, `gfs refresh`, the re-pin after `gfs commit`) | every name it holds, with a new generation for regular files, and every name the merged view answered as absent since the last re-pin |
+| `.git` at a re-seed, and the HEAD-only `gfs switch`: `HEAD`, refs, `config`, `packed-refs`, the index, `gfs.json`, hooks | each path the writer reports |
+| `.git/gfs/`: the overlay's journal and content, `mount.json` | `mount.json` only; the subtree keeps a 1 s TTL (`git_state_ttl`) |
+| the object namespace | nothing writes it behind the kernel; absences cached 60 s (`object_negative_ttl`, ADR 0011) |
+
 When the daemon holds `CAP_SYS_ADMIN` and the kernel offers FUSE passthrough
 (ADR 0015), `open` goes one step further and hands the kernel a *backing
 file* — a memfd holding the inflated blob in local mode, the cache file in

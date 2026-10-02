@@ -295,7 +295,8 @@ Given up, in both cases matching `git switch`:
   (1 second). A negative dentry is not enumerable, so unlike a positive one it
   cannot be invalidated, only waited out. This is the one window with no Git
   equivalent, because Git rewrites the tree through the kernel rather than
-  underneath it.
+  underneath it. *(Withdrawn 2026-10-01, see the last amendment: the daemon
+  now records the names it answers as absent and invalidates them.)*
 
 Both are asserted in `crates/gfs-mount/tests/lifecycle.rs` rather than left to
 the reader — including the negative-TTL window, which is tested as a bounded
@@ -386,3 +387,19 @@ rather than a pool thread. With four threads that is a quarter of the
 mount's request intake for a few milliseconds, not the mount. `gfs mount
 --dispatch pool` restores the previous behaviour; `--dispatch all-inline`
 and `--fuse-threads` remain for experiments.
+
+## Amendment, 2026-10-01: absences are invalidated too, and cached for an hour
+
+The 2026-07-28 amendment gave up one window: a name the new commit adds could
+read as absent for `negative_ttl`, because a negative dentry is not
+enumerable. It is enumerable by the one party that made it: the daemon
+answered the lookup. The merged view now records every `(parent, name)` it
+answers as absent (`Gfs::negative_ttl_for`, flushed at 131 072 names), and a
+re-pin invalidates them with the dentries it already invalidated; a lookup
+that raced the re-pin is answered with a zero TTL. The `.git` files a re-pin
+or a HEAD-only `gfs switch` writes are named by their writers and
+invalidated the same way. With every change behind the kernel accounted for,
+`negative_ttl` and `git_ttl` go from 1 s to an hour, EdenFS's rule
+(`eden/fs/docs/Caching.md`), and the re-pin no longer waits out the last
+negative answer. Measured numbers are in
+`plans/20261001-1858-lessons-from-peer-systems.md`, Phase 3.

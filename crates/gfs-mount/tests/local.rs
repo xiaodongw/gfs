@@ -599,3 +599,81 @@ async fn gfs_switch_moves_a_local_view_between_branches_without_a_checkout() {
   assert!(stock.0, "{}", stock.1);
   assert!(!stock.1.contains("gfs switch"), "{}", stock.1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_switch_changes_behind_the_kernel_is_visible_when_it_returns() {
+  // The kernel caches names, attributes and absences for an hour, in the
+  // merged view and in `.git` alike, so everything `gfs switch` changes from
+  // behind it must be invalidated before the switch returns: no sleep below.
+  // Each of these is first looked up, so the kernel holds what goes stale.
+  use gfs_mount::control::{Request, Response};
+  let clone_dir = tempfile::tempdir().unwrap();
+  let clone = clone_dir.path().join("clone");
+  Job::clone_fixture("basic", &clone);
+  assert!(git_in(&clone, &["branch", "old", "v1.0"]).0);
+  let rev = |name: &str| git_in(&clone, &["rev-parse", name]).1.trim().to_owned();
+  let (main, v1) = (rev("main"), rev("v1.0^{commit}"));
+  let job = Job::local_from(&clone, "main", tempfile::tempdir().unwrap()).await;
+  let ws = job.workspace.clone();
+  let switch = |target: &str, create: bool| Request::Switch {
+    selector: target.to_owned(),
+    branch: None,
+    create,
+    start_point: None,
+    detach: false,
+  };
+  let look = |ws: std::path::PathBuf| {
+    on_fs(move || {
+      let git = |args: &[&str]| git_in(&ws, args).1.trim().to_owned();
+      (
+        std::fs::read(ws.join("docs/guide.md")).ok(),
+        ws.join("src/new.rs").exists(),
+        git(&["rev-parse", "HEAD"]),
+        git(&["symbolic-ref", "HEAD"]),
+        git(&["rev-parse", "--verify", "-q", "refs/heads/old"]),
+        git(&["rev-parse", "--verify", "-q", "refs/heads/fresh"]),
+        git(&["status", "--porcelain"]),
+      )
+    })
+  };
+
+  // `docs` is absent at the root on main, as are the refs the switches add.
+  let (guide, new_rs, head, branch, old, fresh, status) = look(ws.clone()).await;
+  assert_eq!(guide, None);
+  assert!(new_rs);
+  assert_eq!(
+    (head.as_str(), branch.as_str()),
+    (main.as_str(), "refs/heads/main")
+  );
+  assert_eq!((old.as_str(), fresh.as_str()), ("", ""));
+  assert_eq!(status, "");
+
+  // A re-pin: the merged view moves (a name appears at the root, one goes),
+  // and the re-seed writes `HEAD`, the new branch's ref and the index.
+  let Response::Refresh(report) = job.call(switch("old", false)).await else {
+    panic!("switch refused");
+  };
+  assert!(!report.unchanged);
+  let (guide, new_rs, head, branch, old, _, status) = look(ws.clone()).await;
+  assert_eq!(
+    guide.as_deref(),
+    Some(&b"guide\n"[..]),
+    "a name the new pin adds"
+  );
+  assert!(!new_rs, "a name the new pin removes");
+  assert_eq!(head, v1);
+  assert_eq!(branch, "refs/heads/old");
+  assert_eq!(old, v1, "a ref Git had found absent");
+  assert_eq!(status, "");
+
+  // The HEAD-only path: a new branch where HEAD is, no re-pin.
+  let Response::Refresh(report) = job.call(switch("fresh", true)).await else {
+    panic!("switch -c refused");
+  };
+  assert!(report.unchanged);
+  let (_, _, head, branch, _, fresh, status) = look(ws.clone()).await;
+  assert_eq!(head, v1);
+  assert_eq!(branch, "refs/heads/fresh");
+  assert_eq!(fresh, v1, "a ref Git had found absent");
+  assert_eq!(status, "");
+}

@@ -297,6 +297,28 @@ fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> Result<(), std::io::E
   })
 }
 
+/// Create `rel` and its missing ancestors under `dir`, recording each one
+/// created: a directory the kernel may have been told is absent.
+pub(crate) fn create_dirs(
+  dir: &std::path::Path,
+  rel: &str,
+  wrote: &mut Vec<String>,
+) -> Result<(), std::io::Error> {
+  let mut prefix = String::new();
+  for component in rel.split('/').filter(|c| !c.is_empty()) {
+    if !prefix.is_empty() {
+      prefix.push('/');
+    }
+    prefix.push_str(component);
+    match std::fs::create_dir(dir.join(&prefix)) {
+      Ok(()) => wrote.push(prefix.clone()),
+      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+      Err(e) => return Err(e),
+    }
+  }
+  Ok(())
+}
+
 /// Write (or re-point) the real git dir inside a workspace.
 ///
 /// Idempotent, and called again on every repin: `HEAD`, the branch ref, and the
@@ -305,15 +327,24 @@ fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> Result<(), std::io::E
 /// reset. The caller is responsible for refusing the repin when [`local_head`]
 /// shows unpushed commits — or, when the pin equals the commit they were made
 /// on, for seeding around them with `preserve_local_head`.
-pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<(), gfs_types::error::GfsError> {
+///
+/// Returns every path it wrote or created, relative to the git dir: on a
+/// mounted workspace these changed behind the kernel, and the caller must
+/// invalidate each name (`Mount::invalidate_git`), which is what lets `.git`
+/// keep long TTLs.
+pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<Vec<String>, gfs_types::error::GfsError> {
   use gfs_types::error::GfsError;
   let io = |what: &str, e: std::io::Error| {
     GfsError::internal(format!("seeding the workspace git dir ({what}): {e}"))
   };
   let dir = spec.git_dir;
-  std::fs::create_dir_all(dir.join("objects/info")).map_err(|e| io("objects", e))?;
-  std::fs::create_dir_all(dir.join("refs/heads")).map_err(|e| io("refs", e))?;
-  std::fs::create_dir_all(dir.join("hooks")).map_err(|e| io("hooks", e))?;
+  // The git dir itself exists whenever the workspace is mounted, so its
+  // creation is never news to the kernel.
+  std::fs::create_dir_all(dir).map_err(|e| io("git dir", e))?;
+  let mut wrote = Vec::new();
+  create_dirs(dir, "objects/info", &mut wrote).map_err(|e| io("objects", e))?;
+  create_dirs(dir, "refs/heads", &mut wrote).map_err(|e| io("refs", e))?;
+  create_dirs(dir, "hooks", &mut wrote).map_err(|e| io("hooks", e))?;
 
   // The pinned ref view: one branch, captured at pin time. A live-projected ref
   // would move under an index that still describes the old commit, and Git
@@ -323,15 +354,17 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<(), gfs_types::error::GfsErro
     _ if spec.preserve_local_head => {}
     Some(name) if name.starts_with("refs/heads/") => {
       std::fs::write(dir.join("HEAD"), format!("ref: {name}\n")).map_err(|e| io("HEAD", e))?;
-      let ref_path = dir.join(name);
-      std::fs::create_dir_all(ref_path.parent().expect("refs/heads/x has a parent"))
-        .map_err(|e| io("ref dir", e))?;
-      std::fs::write(ref_path, format!("{}\n", facts.commit.to_hex()))
+      wrote.push("HEAD".to_owned());
+      let parent = name.rsplit_once('/').map_or("", |(parent, _)| parent);
+      create_dirs(dir, parent, &mut wrote).map_err(|e| io("ref dir", e))?;
+      std::fs::write(dir.join(name), format!("{}\n", facts.commit.to_hex()))
         .map_err(|e| io("branch ref", e))?;
+      wrote.push(name.to_owned());
     }
     _ => {
       std::fs::write(dir.join("HEAD"), format!("{}\n", facts.commit.to_hex()))
         .map_err(|e| io("HEAD", e))?;
+      wrote.push("HEAD".to_owned());
     }
   }
 
@@ -351,6 +384,7 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<(), gfs_types::error::GfsErro
   };
   std::fs::write(dir.join("objects/info/alternates"), alternates)
     .map_err(|e| io("alternates", e))?;
+  wrote.push("objects/info/alternates".to_owned());
 
   // The required configuration, and the reason each line exists. None of this
   // is enforceable -- `git -c` overrides any of it -- which is why the
@@ -358,6 +392,14 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<(), gfs_types::error::GfsErro
   // budget is the guarantee.
   let fsmonitor = helper_hook(dir, "gfs-fsmonitor")?;
   let lfs_filter = helper_hook(dir, "gfs-lfs-filter")?;
+  for (hook, name) in [
+    (&fsmonitor, "gfs-fsmonitor"),
+    (&lfs_filter, "gfs-lfs-filter"),
+  ] {
+    if hook.is_some() {
+      wrote.push(format!("hooks/{name}"));
+    }
+  }
   // No `core.worktree`: the git dir sits inside the working tree, so Git
   // infers the parent directory — and an absolute worktree path here would
   // break the copied-folder story the relative alternates exists for.
@@ -429,6 +471,7 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<(), gfs_types::error::GfsErro
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&hint, std::fs::Permissions::from_mode(0o755))
       .map_err(|e| io("post-checkout hint", e))?;
+    wrote.push("hooks/gfs-post-checkout".to_owned());
     config.push_str(
       "[hook \"gfs-switch-hint\"]\n\
        \tevent = post-checkout\n\
@@ -513,13 +556,18 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<(), gfs_types::error::GfsErro
     mount = facts.mount_id.as_str(),
     generation = facts.generation,
   ));
-  std::fs::create_dir_all(dir.join(crate::passthrough::STATE_SUBDIR))
-    .map_err(|e| io("gfs dir", e))?;
+  create_dirs(dir, crate::passthrough::STATE_SUBDIR, &mut wrote).map_err(|e| io("gfs dir", e))?;
   write_atomic(&dir.join(GFS_CONFIG), config.as_bytes()).map_err(|e| io("gfs config", e))?;
-  write_user_config(dir, facts, clone_remotes.as_ref(), spec.track_upstream)
-    .map_err(|e| io("config", e))?;
+  wrote.push(GFS_CONFIG.to_owned());
+  if write_user_config(dir, facts, clone_remotes.as_ref(), spec.track_upstream)
+    .map_err(|e| io("config", e))?
+  {
+    wrote.push("config".to_owned());
+  }
 
-  write_packed_refs(dir, facts, clone_remotes.as_ref()).map_err(|e| io("packed-refs", e))?;
+  if write_packed_refs(dir, facts, clone_remotes.as_ref()).map_err(|e| io("packed-refs", e))? {
+    wrote.push("packed-refs".to_owned());
+  }
 
   if let Some(index) = spec.index {
     // With the fsmonitor hook in place, the first `git status` can start
@@ -533,13 +581,15 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<(), gfs_types::error::GfsErro
     let v4 = gfs_git::index::to_v4(index);
     // Atomic above all for the *index*: this is the file gitstatusd mmaps.
     write_atomic(&dir.join("index"), v4.as_deref().unwrap_or(index)).map_err(|e| io("index", e))?;
+    wrote.push("index".to_owned());
   }
 
   // The same machine-readable facts the synthesized surface carried, now inside
   // the real git dir where the shim and the fsmonitor hook find them by
   // resolving the `.git` file.
   write_atomic(&dir.join("gfs.json"), &gfs_json(facts)).map_err(|e| io("gfs.json", e))?;
-  Ok(())
+  wrote.push("gfs.json".to_owned());
+  Ok(wrote)
 }
 
 /// The configuration gfs owns, relative to the git dir. Rewritten on every
@@ -812,12 +862,14 @@ const GFS_CONFIG_INCLUDE: &str = "[include]\n\tpath = gfs/config\n";
 ///
 /// `core.repositoryformatversion` and `core.bare` stay in this file: Git reads
 /// the repository format from it before it follows any include.
+///
+/// Returns whether it wrote the file.
 fn write_user_config(
   dir: &std::path::Path,
   facts: &GitDirFacts,
   clone_remotes: Option<&CloneRemotes>,
   track_upstream: bool,
-) -> Result<(), std::io::Error> {
+) -> Result<bool, std::io::Error> {
   let path = dir.join("config");
   let existing = std::fs::read_to_string(&path).ok();
   let mut config = match existing.as_deref() {
@@ -851,10 +903,11 @@ fn write_user_config(
       add_upstream(&mut config, branch, &upstream);
     }
   }
-  if existing.as_deref() != Some(config.as_str()) {
-    write_atomic(&path, config.as_bytes())?;
+  if existing.as_deref() == Some(config.as_str()) {
+    return Ok(false);
   }
-  Ok(())
+  write_atomic(&path, config.as_bytes())?;
+  Ok(true)
 }
 
 /// Append `branch.<branch>.remote` and `.merge` unless the branch already has
@@ -926,14 +979,14 @@ fn config_value(value: &str) -> String {
 ///
 /// Rewritten on every seed, so a ref deleted locally comes back on the next
 /// repin. That is the same "pinned view" contract `HEAD` and the index already
-/// have.
+/// have. Returns whether it wrote the file.
 fn write_packed_refs(
   dir: &std::path::Path,
   facts: &GitDirFacts,
   clone_remotes: Option<&CloneRemotes>,
-) -> Result<(), std::io::Error> {
+) -> Result<bool, std::io::Error> {
   let Some(refs) = facts.refs.as_ref() else {
-    return Ok(());
+    return Ok(false);
   };
   let mut lines: Vec<(String, String, Option<String>)> = Vec::with_capacity(refs.len());
   for r in refs {
@@ -995,7 +1048,8 @@ fn write_packed_refs(
   }
   // Git reads this file without a lock on the read path, and a partially
   // written one is a repository that has lost refs.
-  write_atomic(&dir.join("packed-refs"), out.as_bytes())
+  write_atomic(&dir.join("packed-refs"), out.as_bytes())?;
+  Ok(true)
 }
 
 /// Install a helper-binary hook wrapper when the binary can be found.
