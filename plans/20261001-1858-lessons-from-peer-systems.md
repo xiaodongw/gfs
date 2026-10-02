@@ -394,6 +394,60 @@ the universe cache, not timed: leaves with ≤ 1 024 directories below need
 writes only the directories whose subtree exceeds the cap, plus their
 children as leaves. Measure warm status and the first-touch walk before
 choosing the cap.
+
+**Follow-up landed 2026-10-02: the seed prunes `UNTR` at 1 024 directories.**
+`with_workspace_caches` lists a directory's children only when more than
+`UNTR_LEAF_DIRS` (1 024) directories sit below it; every other directory is
+a valid leaf with none. The rest of the seed is unchanged, and `to_v4` still
+runs after it. Under `status.showUntrackedFiles=all` it records every
+directory, as before (see Decisions). Universe `master`, private local mount,
+release builds of `e5b79b3` (full) and this change. The cap was set through a
+temporary environment override for the 256 and 4 096 rows. Timings are
+`git status --porcelain` in seconds, with `read_directory` and
+`directories-visited` from `GIT_TRACE2_PERF`. "Typical" is a new file in
+`security/conf/prodam-groups/accounts-admin/dev/account-tree/`, whose leaf
+(`…/accounts-admin`, 63 directories below it) is the same at every cap.
+"Worst" is a new file at least two levels below the cap's largest leaf:
+`wheelhouse/deptrees/fmapi-sglang-tml-inkling` (256 below), `ci/phoenix`
+(1 022) and `data` (3 882). The full cache used the `ci/phoenix` path.
+
+| | full | 256 | **1 024** | 4 096 |
+| --- | ---: | ---: | ---: | ---: |
+| `UNTR` records | 406 122 | 47 834 | 21 513 | 12 245 |
+| `.git/index` | 154.8 MB | 137.2 MB | 135.7 MB | 135.2 MB |
+| first status after mount | 3.70 | 1.44 | 0.58 | 0.51 |
+| warm, median of 5 | 1.93 | 0.56 | **0.47** | 0.42 |
+| `read_directory` / dirs visited (warm) | 1.49 / 406 121 | 0.15 / 47 975 | 0.06 / 21 513 | 0.03 / 12 245 |
+| typical first touch (`opendir`) | 2.61 (7) | 1.36 (68) | 1.18 (68) | 1.08 (68) |
+| … next status | 2.20 | 0.94 | 0.78 | 0.69 |
+| worst first touch (`opendir`) | 2.70 (6) | 1.33 (260) | **1.35 (1 025)** | 1.69 (3 883) |
+| … next status | 2.24 | 0.88 | 0.78 | 0.68 |
+| steady warm after both, median of 5 | 2.22 | 0.88 | 0.76 | 0.68 |
+| records after both touches | 406 121 | 48 294 | 22 598 | 16 189 |
+| `git add -A` (two new files, an edit, a delete) | 67.9 | 67.2 | 67.1 | 64.4 |
+
+1 024 is within 0.05 s of the best warm status and caps a first touch at
+about 1 000 `opendir`s. 4 096 saves another 0.05 s warm but nearly
+quadruples that walk, which costs more where a listing is a round trip. 256
+records twice as many directories for no smaller worst touch on this tree.
+After the touches every row, including the full cache, is about 0.3 s slower
+than its warm row; this was not investigated. The first status at 256 (142
+`opendir`) and on the full cache (587) re-read some directories at the root's
+end of the tree; at 1 024 and 4 096 those directories sit below leaves.
+`git add -A` does not use the untracked cache. Correctness on universe,
+every row: both new files showed as `??`, an edit under
+`cloudformation/private-cloud` (a leaf) as ` M`, a delete under `xerox` (a
+leaf) as ` D`, and `git add -A` staged all four (`A`, `A`, `M`, `D`).
+
+Tests (`gfs-fuse`): `fsmonitor::changes_below_a_leaf_of_the_seeded_untracked_cache_are_seen_and_staged`
+mounts the new `wide` fixture locally (1 100 directories under `wide/`, so
+the root and `wide/` list their children) and checks that the first status
+opens nothing and visits fewer directories than the tree has, and that a new
+file three levels below the leaf `deep/`, an edit and a delete are reported
+and staged, matching Git with neither cache. `show_untracked_all::a_new_file_deep_below_a_leaf_is_seen_with_show_untracked_files_all`
+does the new file with the setting in the global config. With the guard
+removed it fails (`git status` prints nothing). With pruning disabled, the
+first test fails its visited count.
 - **6b. Bazel content digests in xattrs** (Bazel
   `--unix_digest_hash_attribute_name`, SrcFS/Buildbarn pattern), only if
   Bazel builds run inside gfs workspaces: expose a SHA-256 per blob, computed
@@ -495,6 +549,24 @@ Suggested order: 0 → 1 → 2 → 3 → 6a → 4 → 5 → 7; 6b when Bazel is 
   the daemon (deletes the tree); `expectFilesOutsideOfPatterns = false`
   (clears every bit, since every file is present); a daemon that rewrites
   `.git/index` on read (a Git fork's job done in FUSE, VFS for Git's path).
+- **Phase 6a follow-up: no pruned `UNTR` under `status.showUntrackedFiles=all`.**
+  The spike ran with the default flags only. Git v2.54.0 `dir.c`: for a path
+  the fsmonitor answer names, `invalidate_one_component` creates the missing
+  records on the way (`lookup_untracked`: invalid, `recurse` clear) and
+  invalidates every directory up to the root only when `dir_flags` has
+  `DIR_SHOW_OTHER_DIRECTORIES`. With `=all` (`dir_flags` 0) only the path's
+  parent is invalidated. So a leaf two or more levels above a new file stays
+  valid, `read_cached_dir` skips the new record because its `recurse` bit is
+  clear, and `git status` shows nothing. Then the next command that writes
+  the index drops records with `recurse` clear (`write_one_dir`) and moves
+  the token forward, so the file stays hidden. One level below the leaf is
+  fine: the daemon stamps the adopted parent directory, which invalidates the
+  leaf. Reproduced on stock Git with `untr.py prune --expand depth:1` and in
+  the `show_untracked_all` test. Rejected: invalid leaves (Git would read
+  every leaf's subtree on every status); having the daemon name every
+  ancestor (the answer is shared by every flag setting and would grow by
+  each path's depth). Taken: prune only when `dir_flags` has the bit, and
+  otherwise seed the full cache exactly as before.
 - **Instrumentation before tuning.** Phases 3 and 6a are gated on numbers
   Phase 0 produces; EdenFS's own tuning came from per-fetch context and trace
   rings, and gfs's last three plans each found the real cost only after
@@ -553,6 +625,24 @@ Suggested order: 0 → 1 → 2 → 3 → 6a → 4 → 5 → 7; 6b when Bazel is 
   `dir.c` (`read_cached_dir`, `valid_cached_dir`, `treat_directory`,
   `add_patterns`), `read-cache.c` (`index_name_stage_pos`), `sparse-index.c`,
   `fsmonitor.c`, `builtin/sparse-checkout.c`.
+- **Found in the Phase 6a follow-up, not fixed: the seed never sees
+  repository-level Git config.** `gitdir::workspace_caches` runs
+  `git --git-dir /proc/self/fd/<n> config …`. In the child process,
+  `/proc/self` is the child, so the path does not resolve, `git config` exits
+  1 ("no such key"), and every default applies. Only global and system values
+  arrive. A workspace's own `status.showUntrackedFiles=all` is therefore
+  seeded with the default flags. Git sees the mismatch, discards the seed and
+  rebuilds the cache with a full walk. The answer is right but the first
+  status is slow, and a pruned seed is never used under the wrong flags. The
+  same goes for a repo-level `core.excludesFile`. `info/exclude` is read by
+  the daemon itself and is unaffected. Seen through a temporary trace in the
+  `=all` test, which is why that test sets the value globally.
+- **`gfs-mount` tests pick the fsmonitor hook up from `PATH`.** The seed looks
+  for `gfs-fsmonitor` next to the test binary, then on `PATH`. On this box
+  `PATH` has `~/bin/gfs-fsmonitor`, an installed build, so `gfs-mount` tests
+  that run `git status` should be answered by that binary. This follows from
+  the lookup order and was not traced. `gfs-fuse` tests put Cargo's build
+  first on `PATH`.
 - The VFS for Git and Scalar repos are both active: VFS for Git with
   maintenance commits (CI retries, a `reset --mixed` fix), Scalar's
   standalone repo with housekeeping, the code itself in `git/git`.

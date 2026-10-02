@@ -186,6 +186,22 @@ pub struct WorkspaceCaches<'a> {
   pub fsmonitor_token: &'a str,
 }
 
+/// Git's `DIR_SHOW_OTHER_DIRECTORIES` (`dir.h`), set in `dir_flags` unless
+/// `status.showUntrackedFiles=all`.
+const DIR_SHOW_OTHER_DIRECTORIES: u32 = 1 << 1;
+
+/// A directory with at most this many directories below it is recorded as a
+/// leaf of the seeded untracked cache: no children, so Git never walks below
+/// it until something there changes. That bounds the first status after a
+/// change to one leaf's subtree. Measured on universe (406 122 directories,
+/// local mount, release build), warm status / first status after a new file
+/// under the largest leaf: 256 -> 47 834 records, 0.56 s / 1.33 s; 1 024 ->
+/// 21 513 records, 0.47 s / 1.35 s; 4 096 -> 12 245 records, 0.42 s / 1.69 s.
+/// The full cache was 1.93 s warm. 1 024 is within 0.05 s of the best warm
+/// status while capping a first touch at ~1 000 `opendir`s, which matters
+/// more where a listing is a round trip.
+const UNTR_LEAF_DIRS: usize = 1024;
+
 /// The index with the untracked cache (`UNTR`) and fsmonitor (`FSMN`)
 /// extensions appended, as Git would have written them after one status of
 /// the pristine pin. `None` for an index this did not write — anything but
@@ -194,17 +210,40 @@ pub struct WorkspaceCaches<'a> {
 /// Why each piece is safe, read against Git's `dir.c` and `fsmonitor.c`:
 ///
 /// * `FSMN` marks every entry valid under the given token. Git asks the hook
-///   what changed since it; the daemon answers with *every* overlay change
-///   relative to the pin (not a delta), or `/` for a token from another
-///   generation, which makes Git re-check everything.
-/// * `UNTR` records every directory of the tree as valid with no untracked
-///   entries. Git trusts a valid directory without `lstat` only after a
-///   non-trivial fsmonitor answer, which also invalidates the directories of
-///   every path it names; after a `/` answer it compares each directory's
-///   recorded stat data, which is zero here, so every directory is re-read.
-/// * Each directory's `.gitignore` blob ID, and the two global exclude files',
-///   are compared with what is there now; a mismatch invalidates rather than
-///   trusts. So a wrong guess anywhere below costs a walk, never an answer.
+///   what changed since it; the daemon answers with every overlay path
+///   stamped after it (every overlay change, for the seeded token), or `/`
+///   for a token from another generation, which makes Git re-check everything.
+/// * `UNTR` records directories as valid with no untracked entries. Git
+///   trusts a valid directory without `lstat` only after a non-trivial
+///   fsmonitor answer (`valid_cached_dir`), and then visits only the children
+///   the record lists whose `recurse` bit is set (`read_cached_dir`); after a
+///   `/` answer it compares each record's stat data, which is zero here, so
+///   every recorded directory is re-read from disk, and with it everything
+///   below.
+/// * Not every directory is recorded. A directory with more than
+///   [`UNTR_LEAF_DIRS`] directories below it lists its children; any other is
+///   a valid leaf that lists none, so its subtree is never walked. Universe's
+///   406k records cost 1.5 s of Git CPU per status; 21k cost 0.06 s. A leaf
+///   is safe because of how Git takes a path the fsmonitor answer names
+///   (`invalidate_one_component`): it creates the missing records on the way
+///   (`lookup_untracked`, invalid and with `recurse` clear) and, when
+///   `dir_flags` has `DIR_SHOW_OTHER_DIRECTORIES`, invalidates every
+///   directory from the path's parent up to the root. The leaf is among them,
+///   so Git opens it from disk, finds no record for its children, and reads
+///   its whole subtree once, recording it; the siblings' records stay valid.
+///   Every overlay path is named, so nothing untracked hides below a leaf.
+/// * Without `DIR_SHOW_OTHER_DIRECTORIES` (`status.showUntrackedFiles=all`)
+///   Git invalidates only the path's parent. A leaf two or more levels above
+///   a new file stays valid, the record created below it has `recurse` clear,
+///   so `read_cached_dir` skips it and `git status` would not show the file.
+///   Worse, a command that refreshes and writes the index (`git add`) drops
+///   records with `recurse` clear (`write_one_dir`) and advances the token,
+///   so it would stay hidden. So for those flags every directory is recorded,
+///   which is what Git itself builds.
+/// * Each recorded directory's `.gitignore` blob ID, and the two global
+///   exclude files', are compared with what is there now; a mismatch
+///   invalidates rather than trusts. So a wrong guess anywhere below costs a
+///   walk, never an answer.
 pub fn with_workspace_caches(index: &[u8], caches: &WorkspaceCaches<'_>) -> Option<Vec<u8>> {
   const HASH: usize = 20;
   if index.len() < 12 + HASH || &index[..4] != b"DIRC" || index[4..8] != 2u32.to_be_bytes() {
@@ -278,12 +317,27 @@ pub fn with_workspace_caches(index: &[u8], caches: &WorkspaceCaches<'_>) -> Opti
     return None;
   }
 
+  // Directories below each one. A child is always pushed after its parent,
+  // so one pass from the end sees every child before its parent.
+  let mut below = vec![0usize; dirs.len()];
+  for dir in (0..dirs.len()).rev() {
+    below[dir] = dirs[dir].children.iter().map(|c| 1 + below[*c]).sum();
+  }
+  let prune = caches.dir_flags & DIR_SHOW_OTHER_DIRECTORIES != 0;
+  let recorded = |dir: usize| -> &[usize] {
+    if prune && below[dir] <= UNTR_LEAF_DIRS {
+      &[]
+    } else {
+      &dirs[dir].children
+    }
+  };
+
   // Depth-first, parents before children: the order Git writes and reads.
   let mut order = Vec::with_capacity(dirs.len());
   let mut stack = vec![0usize];
   while let Some(dir) = stack.pop() {
     order.push(dir);
-    stack.extend(dirs[dir].children.iter().rev());
+    stack.extend(recorded(dir).iter().rev());
   }
 
   let mut untr = Vec::with_capacity(dirs.len() * 64);
@@ -299,7 +353,7 @@ pub fn with_workspace_caches(index: &[u8], caches: &WorkspaceCaches<'_>) -> Opti
   encode_varint(order.len() as u64, &mut untr);
   for &dir in &order {
     encode_varint(0, &mut untr); // untracked entries
-    encode_varint(dirs[dir].children.len() as u64, &mut untr);
+    encode_varint(recorded(dir).len() as u64, &mut untr);
     untr.extend_from_slice(&dirs[dir].name);
     untr.push(0);
   }

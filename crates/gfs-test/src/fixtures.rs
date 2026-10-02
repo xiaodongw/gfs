@@ -117,6 +117,13 @@ pub const FIXTURES: &[Fixture] = &[
     openable: true,
   },
   Fixture {
+    name: "wide",
+    rationale:
+      "more directories than a seeded untracked-cache leaf holds, and leaves with directories below",
+    build: build_wide,
+    openable: true,
+  },
+  Fixture {
     name: "siblings",
     rationale: "directory names a Git tree and a cache tree sort differently",
     build: build_siblings,
@@ -456,6 +463,33 @@ fn build_siblings(dir: &Path) -> Result<()> {
   }
   write(dir, "top.txt", b"top\n")?;
   commit_all(dir, "siblings")?;
+  Ok(())
+}
+
+/// A tree the seeded untracked cache stops partway down.
+///
+/// The seed records a directory's children only when more than
+/// `gfs_git::index`'s leaf cap of directories sit below it; every other
+/// directory is a leaf Git does not walk until something below it changes.
+/// `wide/` holds 1 100 directories, so the root and `wide/` list their
+/// children and `deep/`, `keep/`, `gone/` are leaves with directories two and
+/// three levels below them.
+fn build_wide(dir: &Path) -> Result<()> {
+  init(dir, &[])?;
+  for i in 0..1100 {
+    write(dir, &format!("wide/d{i:04}/f.txt"), b"w\n")?;
+  }
+  for rel in [
+    "deep/f.txt",
+    "deep/a/f.txt",
+    "deep/a/b/f.txt",
+    "deep/a/b/c/f.txt",
+  ] {
+    write(dir, rel, b"d\n")?;
+  }
+  write(dir, "keep/x/y/file.txt", b"keep\n")?;
+  write(dir, "gone/x/y/file.txt", b"gone\n")?;
+  commit_all(dir, "wide")?;
   Ok(())
 }
 

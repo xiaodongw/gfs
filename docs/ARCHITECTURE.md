@@ -290,6 +290,31 @@ guess can never be the reason a real read gets `EDQUOT`.
 Pages break between directories, never inside one — half a directory cannot
 answer the absence of a name, which is the property the cache exists for.
 
+### The walk `git status` never makes
+
+With the fsmonitor hook installed, the seeded `.git/index` carries the two
+caches Git would otherwise build on its first status: `FSMN` (every entry
+clean under the daemon's token) and an untracked cache, `UNTR`
+(`with_workspace_caches`). `UNTR` does not record every directory. Each
+recorded directory is valid with nothing untracked, and Git trusts it without
+an `lstat` and visits only the children it lists.
+
+| directory | recorded as | Git's walk |
+| --- | --- | --- |
+| more than 1 024 directories below it | valid, lists its children | visits each child's record |
+| any other | valid leaf, no children | stops here |
+| under `status.showUntrackedFiles=all` | every directory recorded | the whole tree of records |
+
+A path the hook names makes Git invalidate the directories from its parent up
+to the root. That includes the leaf above it, which Git then reads from disk
+once, subtree and all, and records. On universe that is 21 513 records
+instead of 406 122, and warm status takes 0.47 s instead of 1.93 s. The first
+status after a change under the largest leaf costs about 1 000 `opendir`s.
+Under `=all` Git invalidates only the parent, so a leaf above a new file
+would hide it; the cache is not pruned there. The reasoning, against Git's
+`dir.c`, is the function's doc comment, and the measurements are in the plan
+`20261001-1858-lessons-from-peer-systems.md` (Phase 6a).
+
 ---
 
 ## 6. The object database projection

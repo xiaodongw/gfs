@@ -34,9 +34,17 @@ fn git_in(workspace: &std::path::Path, args: &[&str]) -> (bool, String) {
 /// The daemon looks next to its own executable, then on `PATH`. In a test the
 /// "daemon" is this test binary, so `PATH` is the route. Once per process:
 /// every test here needs it and they share the environment.
+///
+/// Also points the daemon's own Git at no global or system config and no
+/// global exclude file, which is what [`git_in`] gives Git: the seeded
+/// untracked cache is keyed on that file, and a user's would make Git discard
+/// the seed and rebuild the whole cache on the first status.
 fn install_hook_on_path() {
   static ONCE: std::sync::Once = std::sync::Once::new();
   ONCE.call_once(|| {
+    std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+    std::env::set_var("GIT_CONFIG_SYSTEM", "/dev/null");
+    std::env::set_var("XDG_CONFIG_HOME", "/nonexistent/gfs-test");
     let hook_dir = std::path::Path::new(env!("CARGO_BIN_EXE_gfs-fsmonitor"))
       .parent()
       .unwrap()
@@ -675,4 +683,101 @@ async fn gfs_switch_leaves_local_commits_on_their_branch() {
   })
   .await;
   assert_eq!(run(&["rev-parse", "HEAD"]).await.trim(), feature);
+}
+
+/// `git status --porcelain` with two trace2 counts from the untracked walk --
+/// directories visited and directories opened from disk -- and Git's answer
+/// with neither cache.
+///
+/// The uncached answer takes no lock: a status with either cache configured
+/// off writes the index without that extension, and the next status would
+/// then be testing no cache at all.
+fn traced_status(ws: &std::path::Path) -> (String, u64, u64, String) {
+  let trace = ws.join(".git/status-trace2");
+  let _ = std::fs::remove_file(&trace);
+  let out = std::process::Command::new("git")
+    .env_clear()
+    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+    .env("PATH", "/usr/bin:/bin")
+    .env("GIT_TRACE2_PERF", &trace)
+    .current_dir(ws)
+    .args(["status", "--porcelain"])
+    .output()
+    .unwrap();
+  assert!(
+    out.status.success(),
+    "{}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+  let text = std::fs::read_to_string(&trace).unwrap();
+  let count = |key: &str| -> u64 {
+    text
+      .rsplit(key)
+      .next()
+      .and_then(|rest| {
+        rest
+          .split(|c: char| !c.is_ascii_digit())
+          .next()?
+          .parse()
+          .ok()
+      })
+      .unwrap_or_else(|| panic!("trace2 reports {key}"))
+  };
+  let plain = git_in(
+    ws,
+    &[
+      "--no-optional-locks",
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "core.untrackedCache=false",
+      "status",
+      "--porcelain",
+    ],
+  )
+  .1;
+  (
+    String::from_utf8_lossy(&out.stdout).into_owned(),
+    count("directories-visited:"),
+    count("opendir:"),
+    plain,
+  )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_below_a_leaf_of_the_seeded_untracked_cache_are_seen_and_staged() {
+  // The seed records only directories with many below them; the rest are
+  // leaves Git does not walk. A change below a leaf -- a new file three
+  // levels down, an edit, a delete -- must still be reported and staged.
+  install_hook_on_path();
+  let job = Job::local("wide", "main").await;
+  let ws = job.workspace.clone();
+
+  on_fs(move || {
+    let (status, visited, opened, _) = traced_status(&ws);
+    assert_eq!(status, "");
+    assert_eq!(opened, 0, "the seeded untracked cache was not trusted");
+    // The fixture has 1 112 directories; the seed records 1 105.
+    assert!(visited < 1112, "the walk went below the leaves: {visited}");
+
+    std::fs::write(ws.join("deep/a/b/c/new.txt"), b"new\n").unwrap();
+    std::fs::write(ws.join("keep/x/y/file.txt"), b"edited\n").unwrap();
+    std::fs::remove_file(ws.join("gone/x/y/file.txt")).unwrap();
+    let (status, _, _, plain) = traced_status(&ws);
+    assert_eq!(status, plain);
+    assert_eq!(
+      status,
+      " D gone/x/y/file.txt\n M keep/x/y/file.txt\n?? deep/a/b/c/new.txt\n"
+    );
+    let (ok, out) = git_in(&ws, &["add", "-A"]);
+    assert!(ok, "{out}");
+    let (status, _, _, plain) = traced_status(&ws);
+    assert_eq!(status, plain);
+    assert_eq!(
+      status,
+      "A  deep/a/b/c/new.txt\nD  gone/x/y/file.txt\nM  keep/x/y/file.txt\n"
+    );
+  })
+  .await;
 }
