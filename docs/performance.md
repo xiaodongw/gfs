@@ -155,7 +155,10 @@ long scratch path fails with "path must be shorter than SUN_LEN", so put
 the work directory under `~/gfs-corpus`; `gfs unmount` leaves the host
 process running, and a host from before a rebuild still serves the old
 binary on its socket — list them with `pgrep -af '^.*/gfs-fuse --socket'`
-and kill them before a run.
+and stop the ones on *your* scratch socket by PID before a run. Never
+`pkill gfs-fuse`: the same machine may run the production host
+(`/run/user/<uid>/gfs/host.sock`) serving someone's live workspaces, and
+`pkill -f <pattern>` also matches the shell running it.
 
 ## Per-operation tracing
 
