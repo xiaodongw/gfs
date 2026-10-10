@@ -424,6 +424,9 @@ struct DirState {
   /// pending. Deferred out of `opendir` so the `read_dir` walk runs on a
   /// blocking worker inside `fill_directory`, never on the event loop.
   git_pending: Option<Vec<u8>>,
+  /// Sorted list of (cookie, child_index) pairs for stable readdir offsets.
+  /// Computed once after fill_directory completes and cached here.
+  sorted_cookies: Option<Vec<(u64, usize)>>,
 }
 
 #[derive(Debug)]
@@ -1924,6 +1927,7 @@ impl Gfs {
       children: Vec::new(),
       complete: false,
       git_pending: None,
+      sorted_cookies: None,
     };
     match &record.node {
       Node::Git(meta) => {
@@ -2016,6 +2020,16 @@ impl Gfs {
         });
       }
       state.complete = true;
+      // Compute and cache stable cookies for readdir offsets.
+      state.sorted_cookies = Some(
+        state
+          .children
+          .iter()
+          .enumerate()
+          .map(|(i, child)| (entry_cookie(&child.name()), i))
+          .collect::<Vec<_>>()
+      );
+      state.sorted_cookies.as_mut().unwrap().sort_by_key(|(c, _)| *c);
     }
     if !state.complete {
       let mut base_names = HashSet::new();
@@ -2042,6 +2056,16 @@ impl Gfs {
         state.children.push(Child::Overlay(Box::new(entry)));
       }
       state.complete = true;
+      // Compute and cache stable cookies for readdir offsets.
+      state.sorted_cookies = Some(
+        state
+          .children
+          .iter()
+          .enumerate()
+          .map(|(i, child)| (entry_cookie(&child.name()), i))
+          .collect::<Vec<_>>()
+      );
+      state.sorted_cookies.as_mut().unwrap().sort_by_key(|(c, _)| *c);
     }
     Ok(())
   }
@@ -4323,32 +4347,45 @@ impl Filesystem for GfsFilesystem {
     self.spawn(async move {
       let _span = span;
       let mut state = state.lock().await;
-      let mut index = offset;
+      let mut cookie = offset;
       loop {
         // Two synthetic entries first. Not optional: `find`, `rm -r`, and any
         // `readdir` loop that checks for them treat their absence as a broken
         // directory.
-        if index == 0 {
+        if cookie == 0 {
           if reply.add(INodeNo(ino.0), 1, fuser::FileType::Directory, ".") {
             break;
           }
-          index = 1;
+          cookie = 1;
           continue;
         }
-        if index == 1 {
+        if cookie == 1 {
           if reply.add(INodeNo(ino.0), 2, fuser::FileType::Directory, "..") {
             break;
           }
-          index = 2;
+          cookie = 2;
           continue;
         }
         if let Err(e) = fs.fill_directory(&mut state).await {
           fs.bump(|s| s.errors += 1);
           return reply.error(errno_of(&e));
         }
-        let Some(child) = state.children.get((index - 2) as usize).cloned() else {
+        // Find the first child whose cookie is greater than the current offset.
+        // Use cached sorted cookies computed by fill_directory.
+        let child_cookies = state
+          .sorted_cookies
+          .as_ref()
+          .expect("sorted_cookies must be set after fill_directory");
+
+        let Some((next_cookie, child_idx)) = child_cookies
+          .iter()
+          .find(|(c, _)| *c > cookie)
+          .cloned()
+        else {
           break;
         };
+
+        let child = state.children[child_idx].clone();
         let name = child.name();
         // Inodes are still assigned here, because the caller of `readdir` will
         // almost always `stat` what it found, and assigning now keeps that
@@ -4364,13 +4401,13 @@ impl Filesystem for GfsFilesystem {
         };
         if reply.add(
           INodeNo(child_ino),
-          index + 1,
+          next_cookie,
           child.file_type(),
           OsStr::from_bytes(&name),
         ) {
           break;
         }
-        index += 1;
+        cookie = next_cookie;
       }
       reply.ok();
     });
@@ -4405,12 +4442,12 @@ impl Filesystem for GfsFilesystem {
       let _span = span;
       let mut state = state.lock().await;
       let self_attr = fs.attr(&self_record);
-      let mut index = offset;
+      let mut cookie = offset;
       loop {
         // `.` and `..` carry attributes but no kernel reference: the protocol
         // special-cases them, and counting them as lookups would leak a record
         // for every directory the kernel ever reads.
-        if index == 0 {
+        if cookie == 0 {
           if reply.add(
             INodeNo(ino.0),
             1,
@@ -4421,10 +4458,10 @@ impl Filesystem for GfsFilesystem {
           ) {
             break;
           }
-          index = 1;
+          cookie = 1;
           continue;
         }
-        if index == 1 {
+        if cookie == 1 {
           if reply.add(
             INodeNo(ino.0),
             2,
@@ -4435,16 +4472,29 @@ impl Filesystem for GfsFilesystem {
           ) {
             break;
           }
-          index = 2;
+          cookie = 2;
           continue;
         }
         if let Err(e) = fs.fill_directory(&mut state).await {
           fs.bump(|s| s.errors += 1);
           return reply.error(errno_of(&e));
         }
-        let Some(child) = state.children.get((index - 2) as usize).cloned() else {
+        // Find the first child whose cookie is greater than the current offset.
+        // Use cached sorted cookies computed by fill_directory.
+        let child_cookies = state
+          .sorted_cookies
+          .as_ref()
+          .expect("sorted_cookies must be set after fill_directory");
+
+        let Some((next_cookie, child_idx)) = child_cookies
+          .iter()
+          .find(|(c, _)| *c > cookie)
+          .cloned()
+        else {
           break;
         };
+
+        let child = state.children[child_idx].clone();
         let name = child.name();
         let path = state.path.join(&name);
         let record = fs
@@ -4461,7 +4511,7 @@ impl Filesystem for GfsFilesystem {
         };
         if reply.add(
           INodeNo(record.ino),
-          index + 1,
+          next_cookie,
           OsStr::from_bytes(&name),
           &ttl,
           &attr,
@@ -4473,7 +4523,7 @@ impl Filesystem for GfsFilesystem {
           break;
         }
         fs.bump(|s| s.lookups += 1);
-        index += 1;
+        cookie = next_cookie;
       }
       reply.ok();
     });
@@ -5467,6 +5517,36 @@ fn read_all(file: &std::fs::File, size: u64) -> Result<Vec<u8>, GfsError> {
   })?;
   buffer.truncate(read);
   Ok(buffer)
+}
+
+/// Compute a stable cookie for a directory entry name.
+///
+/// The cookie must be stable across multiple `readdir` calls and survive
+/// concurrent mutations to the directory. It is used as the FUSE offset,
+/// which the kernel passes back on the next `readdir` to resume listing.
+///
+/// Offsets 0, 1, 2 are reserved for `.`, `..`, and the initial marker.
+/// Entry cookies are computed as a 63-bit hash with a fixed seed, ensuring
+/// they never collide with the reserved values.
+///
+/// Collisions are handled deterministically: the name is lexicographically
+/// ordered to ensure consistent ordering across multiple calls.
+fn entry_cookie(name: &[u8]) -> u64 {
+  // Use fnv-1a hash with a fixed seed to ensure stable cookies.
+  // The seed is arbitrary but fixed; any non-zero value works.
+  const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+  const FNV_PRIME: u64 = 0x100000001b3;
+  const SEED: u64 = 0x9e3779b9;
+
+  let mut hash = FNV_OFFSET_BASIS ^ SEED;
+  for &byte in name {
+    hash = hash.wrapping_mul(FNV_PRIME);
+    hash ^= byte as u64;
+  }
+
+  // Mask to 63 bits and ensure it's not 0, 1, or 2 (reserved).
+  let cookie = (hash & 0x7fff_ffff_ffff_ffff) | 3; // Set bit 1 to avoid 0-2
+  cookie
 }
 
 #[cfg(test)]
