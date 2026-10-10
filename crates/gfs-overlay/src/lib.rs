@@ -61,7 +61,6 @@ pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use gfs_types::{BytePath, ObjectId, Timestamp};
 
@@ -317,7 +316,7 @@ struct Inner {
 }
 
 pub struct Overlay {
-  inner: Mutex<Inner>,
+  inner: gfs_types::latency::TimedMutex<Inner>,
   /// Whether released content files are handed to the caller
   /// ([`Overlay::take_released`]) instead of removed. See
   /// [`Overlay::defer_releases`].
@@ -463,7 +462,7 @@ impl Overlay {
     }
 
     Ok(Overlay {
-      inner: Mutex::new(Inner {
+      inner: gfs_types::latency::TimedMutex::new(Inner {
         journal,
         entries,
         children,
@@ -530,6 +529,12 @@ impl Overlay {
     // refuses every subsequent write. SQLite rolls back any open transaction
     // when the guard drops, so the durable state is consistent either way.
     self.inner.lock().unwrap_or_else(|e| e.into_inner())
+  }
+
+  /// Every wait for the overlay's lock: held across content I/O by a copy-up,
+  /// it is what `status` and the fsmonitor answer queue behind.
+  pub fn lock_waits(&self) -> &gfs_types::latency::Latency {
+    self.inner.waits()
   }
 
   pub fn is_empty(&self) -> bool {

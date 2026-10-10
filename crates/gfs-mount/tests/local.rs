@@ -677,3 +677,66 @@ async fn what_a_switch_changes_behind_the_kernel_is_visible_when_it_returns() {
   assert_eq!(fresh, v1, "a ref Git had found absent");
   assert_eq!(status, "");
 }
+
+/// `gfs oplog start` logs every request with its file, process and user; the
+/// control request that started it is logged too, under the caller's pid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operation_log_records_each_request_with_its_name_process_and_user() {
+  use gfs_mount::control::{OpLogAction, Request, Response};
+
+  let job = Job::local("basic", "main").await;
+  let Response::OpLog(status) = job
+    .call(Request::OpLog {
+      action: OpLogAction::Start,
+      seconds: Some(60),
+      pid: None,
+      max_bytes: None,
+    })
+    .await
+  else {
+    panic!("expected an oplog status");
+  };
+  assert!(status.all_until.is_some(), "logging everything after start");
+
+  let workspace = job.workspace.clone();
+  on_fs(move || {
+    assert!(workspace.join("README.md").exists());
+    assert!(!workspace.join("no-such-name").exists());
+  })
+  .await;
+
+  // The writer flushes once its queue drains.
+  let log = status.dir.join(gfs_mount::oplog::ALL_FILE);
+  let mut records: Vec<serde_json::Value> = Vec::new();
+  for _ in 0..50 {
+    records = std::fs::read_to_string(&log)
+      .unwrap_or_default()
+      .lines()
+      .map(|line| serde_json::from_str(line).unwrap())
+      .collect();
+    if records.iter().any(|r| r["path"] == "no-such-name") {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+  }
+  let pid = std::process::id();
+  #[allow(unsafe_code)]
+  let uid = unsafe { libc::getuid() };
+  let lookup = |name: &str| {
+    records
+      .iter()
+      .find(|r| r["op"] == "lookup" && r["path"] == name)
+      .unwrap_or_else(|| panic!("a lookup of {name} in {records:#?}"))
+  };
+  let found = lookup("README.md");
+  assert_eq!(found["pid"], pid);
+  assert_eq!(found["uid"], uid);
+  assert!(found["us"].as_u64().is_some());
+  assert!(found.get("negative").is_none());
+  assert_eq!(lookup("no-such-name")["negative"], true);
+  let control = records
+    .iter()
+    .find(|r| r["op"] == "control:op_log")
+    .expect("the start request itself");
+  assert_eq!(control["pid"], pid);
+}

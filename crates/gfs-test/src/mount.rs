@@ -600,7 +600,12 @@ impl Job {
         repository_id: gfs_types::RepositoryId::parse("local-pending").unwrap(),
         revision_selector: revision.to_owned(),
         cache_quota_bytes: 1 << 30,
-        fs: fs_config(),
+        // The host daemon's default: an operation log, here in the job's
+        // temporary directory.
+        fs: FsConfig {
+          oplog_dir: Some(tmp.path().join("oplog")),
+          ..fs_config()
+        },
         overlay: gfs_overlay::OverlayConfig::default(),
         mount: MountConfig::default(),
         lease_policy: gfs_types::LeasePolicy::adr_0006(),

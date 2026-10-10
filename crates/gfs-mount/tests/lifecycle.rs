@@ -441,6 +441,26 @@ async fn unmount_unpublishes_releases_and_leaves_no_live_mount_behind() {
   assert!(!control::is_live(&job.socket()));
 }
 
+/// The control socket serves connections concurrently: a caller that is slow
+/// to finish -- here one that never sends its request, standing in for an
+/// `FsMonitorChanges` that takes minutes under load -- holds up nobody else,
+/// and least of all `gfs unmount`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_control_caller_does_not_block_inspect_or_unmount() {
+  let backend = Backend::start("basic").await;
+  let job = Job::start(&backend, "main").await;
+  let socket = job.socket();
+  let _stalled = on_fs(move || std::os::unix::net::UnixStream::connect(&socket).unwrap()).await;
+
+  let inspect = tokio::time::timeout(Duration::from_secs(10), job.call(Request::Inspect));
+  assert!(
+    matches!(inspect.await, Ok(Response::Inspect(_))),
+    "inspect answers while another caller holds a connection"
+  );
+  let unmount = tokio::time::timeout(Duration::from_secs(30), job.call(Request::Unmount));
+  assert!(matches!(unmount.await, Ok(Response::Unmounted)));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_host_over_one_workspace_is_refused() {
   // Two mounts would each believe they owned the lease, and each would release it

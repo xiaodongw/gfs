@@ -171,8 +171,58 @@ pub enum Request {
   CommitPlan,
   /// Adopt a commit that was just made, and re-pin the view to it.
   AdoptCommit { commit: String },
+  /// The operation log ([`crate::oplog`]): log every request to `ops.jsonl`
+  /// for a while, stop, or just report. `slow.jsonl` is always on.
+  OpLog {
+    action: OpLogAction,
+    /// How long `Start` logs for; [`crate::oplog::DEFAULT_WINDOW`] if absent.
+    #[serde(default)]
+    seconds: Option<u64>,
+    /// Log only this process's requests.
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    max_bytes: Option<u64>,
+  },
   /// Release the lease, unmount, and exit.
   Unmount,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpLogAction {
+  Start,
+  Stop,
+  Status,
+}
+
+impl Request {
+  /// The request's wire name, as the metrics and the operation log label it.
+  pub fn name(&self) -> &'static str {
+    match self {
+      Request::Inspect => "inspect",
+      Request::Trace => "trace",
+      Request::Health => "health",
+      Request::Refresh => "refresh",
+      Request::Switch { .. } => "switch",
+      Request::Status => "status",
+      Request::FsMonitorChanges { .. } => "fs_monitor_changes",
+      Request::Diff => "diff",
+      Request::Export { .. } => "export",
+      Request::Search(_) => "search",
+      Request::Log { .. } => "log",
+      Request::DiffRevs { .. } => "diff_revs",
+      Request::Ls { .. } => "ls",
+      Request::Cat { .. } => "cat",
+      Request::Blame { .. } => "blame",
+      Request::LfsClean { .. } => "lfs_clean",
+      Request::LfsSmudge { .. } => "lfs_smudge",
+      Request::CommitPlan => "commit_plan",
+      Request::AdoptCommit { .. } => "adopt_commit",
+      Request::OpLog { .. } => "op_log",
+      Request::Unmount => "unmount",
+    }
+  }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -219,6 +269,13 @@ pub struct MountReport {
   /// This workspace's own share of the odb traffic, counted at its view mount.
   #[serde(default)]
   pub odb_job: crate::odb::OdbViewStats,
+  /// The host process's heap: what Rust code holds live (`None` without the
+  /// counting allocator) and what is resident as anonymous memory, live or
+  /// not. Daemon-wide, so every mount on a host reports the same figures.
+  #[serde(default)]
+  pub heap_allocated: Option<u64>,
+  #[serde(default)]
+  pub resident_anonymous: Option<u64>,
   pub live_inodes: usize,
   pub assigned_inodes: usize,
   /// The base listing cache: directories and entries held (bounded by
@@ -472,6 +529,7 @@ pub enum Response {
   LfsSmudge {
     path: std::path::PathBuf,
   },
+  OpLog(Box<crate::oplog::OpLogStatus>),
   Unmounted,
   Error {
     code: String,
@@ -563,6 +621,8 @@ pub enum HostRequest {
   /// its per-mount control socket is bound.
   CreateMount(Box<MountRequest>),
   ListMounts,
+  /// The host's metrics page, in Prometheus's text format (`gfs metrics`).
+  Metrics,
   /// Tear one mount down. `gfs unmount` reaches the same code through the mount's
   /// own socket; this exists for an orchestrator holding only the host socket.
   DestroyMount {
@@ -612,6 +672,9 @@ pub enum HostResponse {
     mounts: Vec<MountSummary>,
   },
   Destroyed,
+  Metrics {
+    text: String,
+  },
   ShuttingDown,
   Error {
     code: String,

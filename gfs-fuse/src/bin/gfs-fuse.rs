@@ -91,10 +91,31 @@ struct Args {
   /// background hosts it starts.
   #[arg(long)]
   registry: Option<PathBuf>,
+
+  /// Where the operation log goes: `slow.jsonl` always, `ops.jsonl` while
+  /// `gfs oplog start` has it on. Default `$XDG_STATE_HOME/gfs/oplog`.
+  #[arg(long, env = "GFS_OPLOG_DIR")]
+  oplog_dir: Option<PathBuf>,
+
+  /// Serve Prometheus metrics at `http://<addr>/metrics`, e.g.
+  /// `127.0.0.1:9464`. Off by default: a TCP port is readable by every user on
+  /// the machine, which the 0600 sockets are not. The page names workspaces,
+  /// never files. `gfs daemon metrics` prints the same page without it.
+  #[arg(long, env = "GFS_METRICS_LISTEN")]
+  metrics_listen: Option<std::net::SocketAddr>,
+
+  /// Requests at least this slow, in milliseconds, go to `slow.jsonl`.
+  #[arg(long, env = "GFS_SLOW_REQUEST_MS", default_value_t = 10)]
+  slow_request_ms: u64,
 }
+
+/// Counted, so `gfs inspect` can tell live heap from allocator overhead.
+#[global_allocator]
+static ALLOCATOR: gfs_mount::heap::Counting = gfs_mount::heap::Counting;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+  gfs_mount::heap::mark_installed();
   tracing_subscriber::fmt()
     .with_env_filter(
       tracing_subscriber::EnvFilter::try_from_default_env()
@@ -106,6 +127,7 @@ async fn main() -> Result<()> {
     .init();
 
   let args = Args::parse();
+  let metrics_listen = args.metrics_listen;
   let config = HostConfig {
     socket: args.socket.unwrap_or_else(gfs_mount::host::default_socket),
     grpc_endpoint: args.endpoint,
@@ -118,6 +140,8 @@ async fn main() -> Result<()> {
       read_prefetch_threshold: args.read_prefetch_threshold,
       zero_message_open: args.zero_message_open,
       zero_message_opendir: args.zero_message_opendir,
+      oplog_dir: Some(args.oplog_dir.unwrap_or_else(gfs_mount::oplog::default_dir)),
+      slow_request: std::time::Duration::from_millis(args.slow_request_ms),
       ..FsConfig::default()
     },
     odb_residency_bytes: args.odb_residency_budget,
@@ -131,6 +155,32 @@ async fn main() -> Result<()> {
     pid = std::process::id(),
     "the GFS host is listening"
   );
+
+  if let Some(addr) = metrics_listen {
+    let listener = tokio::net::TcpListener::bind(addr)
+      .await
+      .with_context(|| format!("binding the metrics listener on {addr}"))?;
+    tracing::info!(%addr, "serving metrics at /metrics");
+    let served = Arc::clone(&host);
+    let app = axum::Router::new().route(
+      "/metrics",
+      axum::routing::get(move || {
+        let host = Arc::clone(&served);
+        async move {
+          let page = host.render_metrics().await.unwrap_or_default();
+          (
+            [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+            page,
+          )
+        }
+      }),
+    );
+    tokio::spawn(async move {
+      if let Err(e) = axum::serve(listener, app).await {
+        tracing::error!(error = %e, "the metrics listener stopped");
+      }
+    });
+  }
 
   // A signal is a *request* to tear down cleanly, not a reason to abandon leases.
   // ADR 0003 measured that a mount point survives its daemon and returns ENOTCONN

@@ -266,6 +266,28 @@ enum Command {
     trace: bool,
   },
 
+  /// The operation log: one JSON line per filesystem request. Requests slower
+  /// than the host's threshold always go to `slow.jsonl`; `start` adds every
+  /// request to `ops.jsonl` for a while.
+  Oplog {
+    action: OpLogArg,
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// How long `start` logs for. Default 300.
+    #[arg(long)]
+    seconds: Option<u64>,
+    /// Log only this process's requests.
+    #[arg(long)]
+    pid: Option<u32>,
+    /// Cap on `ops.jsonl`, which keeps one rotated file besides. Default 1 GiB.
+    #[arg(long)]
+    max_bytes: Option<u64>,
+    #[arg(long)]
+    json: bool,
+  },
+
   /// Daemon and lease health. Exits non-zero when the lease is not renewing.
   Health {
     #[arg(long)]
@@ -495,6 +517,13 @@ enum Command {
   Lease(LeaseCommand),
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum OpLogArg {
+  Start,
+  Stop,
+  Status,
+}
+
 #[derive(Subcommand, Debug)]
 enum LeaseCommand {
   /// Create a lease, pinning a commit.
@@ -525,6 +554,9 @@ enum DaemonCommand {
     #[arg(long)]
     json: bool,
   },
+  /// The host's metrics, in Prometheus's text format: what
+  /// `gfs-fuse --metrics-listen` serves at `/metrics`.
+  Metrics,
   /// Unmount every workspace this host serves, then stop it.
   Stop,
 }
@@ -1102,6 +1134,14 @@ fn print_report(report: &gfs_mount::control::MountReport) {
     "inodes     {} live, {} numbered; listings of {} directories ({} entries) cached",
     report.live_inodes, report.assigned_inodes, report.listing_dirs, report.listing_entries
   );
+  // Host-wide. Live heap far below resident anonymous memory is the
+  // allocator's overhead, not the daemon's data.
+  if let Some(resident) = report.resident_anonymous {
+    let live = report
+      .heap_allocated
+      .map_or_else(|| "unknown".to_string(), |b| format!("{} MiB", b >> 20));
+    println!("heap       {live} live (Rust), {} MiB resident anonymous (host)", resident >> 20);
+  }
   // The prefetch line answers "did reading the pattern pay off": listings
   // filled by a recursive fetch are the round trips a walk did not make, and
   // prefetched bytes are what speculation cost.
@@ -1589,6 +1629,15 @@ async fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(gfs_mount::host::default_socket);
       match command {
+        DaemonCommand::Metrics => {
+          if !gfs_mount::control::is_live(&socket) {
+            bail!("no GFS host is listening on {}", socket.display());
+          }
+          let HostResponse::Metrics { text } = call_host(&socket, &HostRequest::Metrics)? else {
+            bail!("the host answered a metrics request with something else");
+          };
+          print!("{text}");
+        }
         DaemonCommand::Status { json } => {
           // Not started on demand: "is a host running" is the question, and
           // starting one to answer it would make the answer always yes.
@@ -1672,6 +1721,55 @@ async fn main() -> Result<()> {
         if let Some(trace) = &trace {
           print_trace(trace);
         }
+      }
+    }
+
+    Command::Oplog {
+      action,
+      workspace,
+      state_dir,
+      seconds,
+      pid,
+      max_bytes,
+      json,
+    } => {
+      let (_workspace, state_dir) = locate(workspace, state_dir)?;
+      let action = match action {
+        OpLogArg::Start => gfs_mount::control::OpLogAction::Start,
+        OpLogArg::Stop => gfs_mount::control::OpLogAction::Stop,
+        OpLogArg::Status => gfs_mount::control::OpLogAction::Status,
+      };
+      let request = Request::OpLog {
+        action,
+        seconds: *seconds,
+        pid: *pid,
+        max_bytes: *max_bytes,
+      };
+      let Response::OpLog(status) = call(&state_dir, &request)? else {
+        bail!("the daemon answered an oplog request with something else");
+      };
+      if *json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+      } else {
+        let dir = status.dir.display();
+        println!(
+          "slow       {dir}/{} (requests >= {} ms, every workspace)",
+          gfs_mount::oplog::SLOW_FILE,
+          status.slow_threshold_micros / 1000
+        );
+        match status.all_until {
+          Some(until) => {
+            let left = until.saturating_sub(gfs_mount::oplog::now() as u64);
+            let who = status.pid.map_or_else(|| "every process".to_string(), |p| format!("pid {p}"));
+            println!(
+              "all        {dir}/{} for {left}s more, {who}, capped at {} MiB",
+              gfs_mount::oplog::ALL_FILE,
+              status.max_bytes >> 20
+            );
+          }
+          None => println!("all        off"),
+        }
+        println!("records    {} queued, {} dropped (host-wide)", status.queued, status.dropped);
       }
     }
 

@@ -367,3 +367,44 @@ async fn a_stopped_host_is_remounted_from_its_record_until_unmounted() {
   }
   assert!(registry::recorded(&workspace).unwrap().is_none());
 }
+
+/// `gfs daemon metrics`: the host's page carries each workspace's request
+/// latency after a read, and is well-formed with more than one mount -- every
+/// family declared once, its samples together, across workspaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_metrics_page_reports_each_workspace_and_declares_each_family_once() {
+  let backend = Backend::start("basic").await;
+  let job = Job::start(&backend, "main").await;
+  let (_second, second_workspace, _second_state) = job.alongside(&backend, "main", "other").await;
+  let (a, b) = (job.workspace.clone(), second_workspace.clone());
+  on_fs(move || {
+    std::fs::read(a.join("README.md")).unwrap();
+    std::fs::read(b.join("README.md")).unwrap();
+  })
+  .await;
+
+  let HostResponse::Metrics { text } = call(&job.host.config().socket, HostRequest::Metrics).await
+  else {
+    panic!("expected the metrics page");
+  };
+  assert!(text.contains("gfs_mounts 2\n"), "{text}");
+  for workspace in [&job.workspace, &second_workspace] {
+    let lookups = format!(
+      "gfs_fuse_request_seconds_count{{workspace=\"{}\",op=\"lookup\",area=\"tree\"}}",
+      workspace.display()
+    );
+    assert!(text.contains(&lookups), "{lookups} in\n{text}");
+  }
+  let mut declared = std::collections::HashSet::new();
+  let mut current = None;
+  for line in text.lines() {
+    if let Some(rest) = line.strip_prefix("# TYPE ") {
+      let family = rest.split(' ').next().unwrap().to_owned();
+      assert!(declared.insert(family.clone()), "{family} declared twice");
+      current = Some(family);
+    } else if !line.starts_with('#') {
+      let family = current.as_deref().expect("a sample after a TYPE line");
+      assert!(line.starts_with(family), "{line} outside its family {family}");
+    }
+  }
+}

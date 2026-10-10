@@ -192,6 +192,76 @@ impl MountHost {
     }
   }
 
+  /// [`MountHost::metrics`] on the blocking pool: it takes each mount's
+  /// locks, and one held for minutes must cost a scrape, not a runtime worker.
+  pub async fn render_metrics(self: &Arc<Self>) -> Option<String> {
+    let host = Arc::clone(self);
+    tokio::task::spawn_blocking(move || host.metrics()).await.ok()
+  }
+
+  /// The host's metrics page: process-wide families, then every mount's.
+  pub fn metrics(&self) -> String {
+    use crate::prometheus::Exposition;
+    let mounts: Vec<Arc<Mount>> = self
+      .mounts
+      .lock()
+      .expect("mounts")
+      .values()
+      .map(|entry| Arc::clone(&entry.mount))
+      .collect();
+    let mut out = Exposition::default();
+    let none: [(&str, &str); 0] = [];
+    out.gauge("gfs_mounts", "Mounts this host serves.", &none, mounts.len() as f64);
+    out.gauge(
+      "gfs_filesystems_alive",
+      "Filesystems alive in the process; above gfs_mounts means one outlived its unmount.",
+      &none,
+      crate::fs::filesystems_alive() as f64,
+    );
+    if let Some(live) = crate::heap::allocated() {
+      out.gauge("gfs_heap_live_bytes", "Heap Rust code holds (not libgit2's).", &none, live as f64);
+    }
+    if let Some(resident) = crate::heap::resident_anonymous() {
+      out.gauge(
+        "gfs_resident_anonymous_bytes",
+        "Resident anonymous memory: every allocator's, live or not.",
+        &none,
+        resident as f64,
+      );
+    }
+    if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+      out.gauge("gfs_threads", "Threads in the host process.", &none, tasks.count() as f64);
+    }
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+      let metrics = runtime.metrics();
+      out.gauge("gfs_runtime_workers", "Tokio worker threads.", &none, metrics.num_workers() as f64);
+      out.gauge("gfs_runtime_alive_tasks", "Tokio tasks alive.", &none, metrics.num_alive_tasks() as f64);
+      out.gauge(
+        "gfs_runtime_global_queue_depth",
+        "Tasks waiting in Tokio's global queue.",
+        &none,
+        metrics.global_queue_depth() as f64,
+      );
+      let busy: f64 = (0..metrics.num_workers())
+        .map(|w| metrics.worker_total_busy_duration(w).as_secs_f64())
+        .sum();
+      out.gauge("gfs_runtime_busy_seconds", "Total time Tokio workers spent busy.", &none, busy);
+    }
+    if let Some(status) = mounts.iter().find_map(|m| m.oplog_status()) {
+      out.counter("gfs_oplog_records_total", "Records handed to the operation log writer.", &none, status.queued);
+      out.counter(
+        "gfs_oplog_dropped_total",
+        "Records dropped because the operation log writer's queue was full.",
+        &none,
+        status.dropped,
+      );
+    }
+    for mount in &mounts {
+      mount.metrics(&mut out);
+    }
+    out.finish()
+  }
+
   pub fn list(&self) -> Vec<MountSummary> {
     let mut summaries: Vec<_> = self
       .mounts
@@ -637,6 +707,10 @@ impl MountHost {
   async fn handle(self: &Arc<Self>, request: HostRequest) -> HostResponse {
     match request {
       HostRequest::Info => HostResponse::Info(Box::new(self.info())),
+      HostRequest::Metrics => match self.render_metrics().await {
+        Some(text) => HostResponse::Metrics { text },
+        None => HostResponse::from_error(&GfsError::internal("rendering the metrics failed")),
+      },
       HostRequest::CreateMount(request) => match self.create_mount(*request).await {
         Ok(report) => HostResponse::Mounted(Box::new(report)),
         Err(e) => HostResponse::from_error(&e),

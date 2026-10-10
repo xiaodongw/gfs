@@ -234,6 +234,11 @@ pub struct FsConfig {
   /// listing from the inode. Off by default -- a handle is what keeps a
   /// listing's offsets stable while it is paged.
   pub zero_message_opendir: bool,
+  /// Where the operation log is written ([`crate::oplog`]); `None` writes
+  /// none. The host daemon passes [`crate::oplog::default_dir`].
+  pub oplog_dir: Option<std::path::PathBuf>,
+  /// Requests at least this slow are always logged, to `slow.jsonl`.
+  pub slow_request: Duration,
 }
 
 /// When the kernel is told this filesystem has no `open`.
@@ -319,6 +324,8 @@ impl Default for FsConfig {
       writeback_cache: false,
       zero_message_open: ZeroMessageOpen::Auto,
       zero_message_opendir: false,
+      oplog_dir: None,
+      slow_request: crate::oplog::DEFAULT_SLOW,
     }
   }
 }
@@ -570,6 +577,31 @@ impl BackingCache {
       self.order.remove(&tick);
       self.bytes -= evicted.bytes;
     }
+  }
+}
+
+/// Filesystems alive in this process. More than the host's mount count means
+/// a filesystem outlived its unmount -- on 2026-10-09, a FUSE session thread
+/// that did not exit even after a lazy unmount, holding the whole inode table.
+static FILESYSTEMS_ALIVE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn filesystems_alive() -> usize {
+  FILESYSTEMS_ALIVE.load(Ordering::Relaxed)
+}
+
+#[derive(Debug)]
+struct Alive;
+
+impl Alive {
+  fn new() -> Alive {
+    FILESYSTEMS_ALIVE.fetch_add(1, Ordering::Relaxed);
+    Alive
+  }
+}
+
+impl Drop for Alive {
+  fn drop(&mut self) {
+    FILESYSTEMS_ALIVE.fetch_sub(1, Ordering::Relaxed);
   }
 }
 
@@ -915,7 +947,7 @@ pub struct Gfs {
   cache: Arc<BlobCache>,
   config: FsConfig,
   owner: Ownership,
-  inodes: Mutex<InodeTable>,
+  inodes: gfs_types::latency::TimedMutex<InodeTable>,
   dirs: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<DirState>>>>,
   files: Mutex<HashMap<u64, Arc<FileState>>>,
   next_handle: AtomicU64,
@@ -955,6 +987,7 @@ pub struct Gfs {
   candidates: Mutex<Vec<OverlayEntry>>,
   /// Every request the kernel sent, for `gfs inspect --trace`.
   pub trace: Arc<crate::trace::RequestTrace>,
+  _alive: Alive,
 }
 
 impl std::fmt::Debug for Gfs {
@@ -995,7 +1028,7 @@ impl Gfs {
       cache,
       config,
       owner: Ownership::current(),
-      inodes: Mutex::new(inodes),
+      inodes: gfs_types::latency::TimedMutex::new(inodes),
       dirs: Mutex::new(HashMap::new()),
       files: Mutex::new(HashMap::new()),
       next_handle: AtomicU64::new(1),
@@ -1014,6 +1047,7 @@ impl Gfs {
       deferred: Mutex::new(DeferredContent::default()),
       candidates: Mutex::new(Vec::new()),
       trace: Arc::default(),
+      _alive: Alive::new(),
     })
   }
 
@@ -1509,6 +1543,16 @@ impl Gfs {
       }
     }
     attr
+  }
+
+  /// Every wait for the inode table's lock, which nearly every request takes.
+  pub fn inode_lock_waits(&self) -> &gfs_types::latency::Latency {
+    self.inodes.waits()
+  }
+
+  /// The inode's current path, for the operation log.
+  pub fn path_of(&self, ino: u64) -> Option<BytePath> {
+    self.record(ino).map(|record| record.path)
   }
 
   fn record(&self, ino: u64) -> Option<Record> {
@@ -3029,7 +3073,7 @@ impl GfsFilesystem {
   /// carries -- the `Future` contract, not a property of one crate.
   /// Open the trace span for one request; see [`crate::trace`].
   fn span(&self, op: Op, req: &Request, ino: INodeNo) -> Span {
-    self.fs.trace.span(op, ino.0, req.pid())
+    self.fs.trace.span(op, ino.0, req.pid(), req.uid())
   }
 
   fn spawn<F>(&self, future: F)
@@ -3172,6 +3216,7 @@ impl Filesystem for GfsFilesystem {
 
   fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEntry) {
     let mut span = self.span(Op::Lookup, req, parent);
+    span.name(name.as_bytes());
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     self.spawn(async move {
@@ -3525,7 +3570,8 @@ impl Filesystem for GfsFilesystem {
     flags: i32,
     reply: fuser::ReplyCreate,
   ) {
-    let span = self.span(Op::Create, req, parent);
+    let mut span = self.span(Op::Create, req, parent);
+    span.name(name.as_bytes());
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     self.spawn(async move {
@@ -3742,7 +3788,8 @@ impl Filesystem for GfsFilesystem {
     _lock_owner: Option<fuser::LockOwner>,
     reply: fuser::ReplyData,
   ) {
-    let span = self.span(Op::Read, req, ino);
+    let mut span = self.span(Op::Read, req, ino);
+    span.bytes(u64::from(size));
     let fs = Arc::clone(&self.fs);
     let state = fs.files.lock().expect("file handles").get(&fh.0).cloned();
     let Some(state) = state else {
@@ -3843,7 +3890,8 @@ impl Filesystem for GfsFilesystem {
     _lock_owner: Option<fuser::LockOwner>,
     reply: fuser::ReplyWrite,
   ) {
-    let span = self.span(Op::Write, req, ino);
+    let mut span = self.span(Op::Write, req, ino);
+    span.bytes(data.len() as u64);
     let fs = Arc::clone(&self.fs);
     let state = fs.files.lock().expect("file handles").get(&fh.0).cloned();
     let Some(state) = state else {
@@ -4684,7 +4732,8 @@ impl Filesystem for GfsFilesystem {
     _umask: u32,
     reply: fuser::ReplyEntry,
   ) {
-    let span = self.span(Op::Mkdir, req, parent);
+    let mut span = self.span(Op::Mkdir, req, parent);
+    span.name(name.as_bytes());
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     self.spawn(async move {
@@ -4751,7 +4800,8 @@ impl Filesystem for GfsFilesystem {
     link: &std::path::Path,
     reply: fuser::ReplyEntry,
   ) {
-    let span = self.span(Op::Symlink, req, parent);
+    let mut span = self.span(Op::Symlink, req, parent);
+    span.name(name.as_bytes());
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     let target = link.as_os_str().as_bytes().to_vec();
@@ -4811,7 +4861,8 @@ impl Filesystem for GfsFilesystem {
   }
 
   fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
-    let span = self.span(Op::Unlink, req, parent);
+    let mut span = self.span(Op::Unlink, req, parent);
+    span.name(name.as_bytes());
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     self.spawn(async move {
@@ -4824,7 +4875,8 @@ impl Filesystem for GfsFilesystem {
   }
 
   fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
-    let span = self.span(Op::Rmdir, req, parent);
+    let mut span = self.span(Op::Rmdir, req, parent);
+    span.name(name.as_bytes());
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     self.spawn(async move {
@@ -4846,7 +4898,9 @@ impl Filesystem for GfsFilesystem {
     flags: fuser::RenameFlags,
     reply: fuser::ReplyEmpty,
   ) {
-    let span = self.span(Op::Rename, req, parent);
+    let mut span = self.span(Op::Rename, req, parent);
+    span.name(name.as_bytes());
+    span.to(newparent.0, newname.as_bytes());
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
     let newname = newname.as_bytes().to_vec();
@@ -4870,7 +4924,8 @@ impl Filesystem for GfsFilesystem {
     newname: &OsStr,
     reply: fuser::ReplyEntry,
   ) {
-    let span = self.span(Op::Link, req, ino);
+    let mut span = self.span(Op::Link, req, ino);
+    span.to(newparent.0, newname.as_bytes());
     // Inside `.git`, hard links are real: `git clone --local` and pack
     // plumbing use them, and the passthrough forwards to a filesystem that
     // has them. Everywhere else `EPERM` stands — not `EROFS` — because
@@ -4916,13 +4971,14 @@ impl Filesystem for GfsFilesystem {
     &self,
     req: &Request,
     parent: INodeNo,
-    _name: &OsStr,
+    name: &OsStr,
     mode: u32,
     _umask: u32,
     _rdev: u32,
     reply: fuser::ReplyEntry,
   ) {
-    let _span = self.span(Op::Mknod, req, parent);
+    let mut span = self.span(Op::Mknod, req, parent);
+    span.name(name.as_bytes());
     // Device nodes, FIFOs, and sockets are documented unsupported (DESIGN.md
     // section 8.2): none of them can be exported as a Git tree entry. A plain
     // file through `mknod` rather than `create` is rare but legal, and it is the

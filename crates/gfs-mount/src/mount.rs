@@ -306,6 +306,27 @@ impl std::fmt::Debug for Pin {
 /// step that never returns strands the whole job.
 const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// What the filesystem's request trace reports through: this workspace's
+/// label and, when the host keeps one, the operation log. A log directory that
+/// cannot be created costs the log, never the mount.
+fn observer(fs: &Arc<Gfs>, workspace: &Path, config: &FsConfig) -> crate::trace::Observer {
+  let oplog = config.oplog_dir.as_ref().and_then(|dir| {
+    match crate::oplog::Writer::shared(dir) {
+      Ok(writer) => Some(crate::oplog::OpLog::new(writer, config.slow_request)),
+      Err(e) => {
+        tracing::warn!(dir = %dir.display(), error = %e, "the operation log is off");
+        None
+      }
+    }
+  });
+  let weak = Arc::downgrade(fs);
+  crate::trace::Observer {
+    workspace: workspace.display().to_string().into(),
+    oplog,
+    resolve: Box::new(move |ino| weak.upgrade()?.path_of(ino)),
+  }
+}
+
 /// Unmount, and force it if the kernel will not cooperate in time.
 ///
 /// The lazy unmount detaches the mount point immediately and lets the kernel
@@ -405,6 +426,11 @@ pub struct Mount {
   /// would leave the filesystem on one commit and `mount.json` naming another.
   repinning: tokio::sync::Mutex<()>,
   shutting_down: AtomicBool,
+  /// Set once the teardown has finished. Every caller of
+  /// [`Mount::shutdown`] waits on it, so a second `Unmount` -- the control
+  /// socket serves requests concurrently -- answers only once the first's
+  /// unmount is really done, never before it.
+  teardown: tokio::sync::OnceCell<()>,
 }
 
 impl std::fmt::Debug for Mount {
@@ -585,6 +611,7 @@ impl Mount {
       resolved.root,
       config.fs.clone(),
     );
+    fs.trace.attach(observer(&fs, &config.workspace, &config.fs));
 
     // A mount whose kernel sends no `release` settles written rows on a
     // timer instead; the sweep ends with the filesystem.
@@ -611,6 +638,7 @@ impl Mount {
       current: Mutex::new(resolved.pin),
       repinning: tokio::sync::Mutex::new(()),
       shutting_down: AtomicBool::new(false),
+      teardown: tokio::sync::OnceCell::new(),
       selector: Mutex::new(config.revision_selector.clone()),
       work_branch: Mutex::new(None),
       prewarm: (config.prewarm && config.local_clone.is_some())
@@ -767,6 +795,54 @@ impl Mount {
       .health()
   }
 
+  /// This workspace's families on the host's metrics page.
+  pub fn metrics(&self, out: &mut crate::prometheus::Exposition) {
+    let report = self.inspect();
+    let workspace = self.config.workspace.display().to_string();
+    let labels = [("workspace", workspace.as_str())];
+    let gauges: [(&'static str, &str, f64); 11] = [
+      ("gfs_generation", "The published mount generation.", report.generation as f64),
+      ("gfs_inodes_live", "Inodes the kernel holds, with a record each.", report.live_inodes as f64),
+      ("gfs_inodes_numbered", "Names ever numbered, kept for the life of the mount.", report.assigned_inodes as f64),
+      ("gfs_listing_cache_dirs", "Directories in the base listing cache.", report.listing_dirs as f64),
+      ("gfs_listing_cache_entries", "Entries in the base listing cache.", report.listing_entries as f64),
+      ("gfs_unopened_descriptors", "Descriptors cached for zero-message open.", report.unopened_descriptors as f64),
+      ("gfs_parked_git_files", "Descriptors parked on replaced .git files.", report.parked_git_files as f64),
+      ("gfs_deferred_content", "Content files kept for inodes the kernel still holds.", report.deferred_content as f64),
+      ("gfs_overlay_entries", "Overlay rows: paths the workspace changed.", report.overlay.entries as f64),
+      ("gfs_overlay_whiteouts", "Overlay rows that delete a base path.", report.overlay.whiteouts as f64),
+      ("gfs_overlay_bytes", "Bytes of local content the overlay holds.", report.overlay.local_bytes as f64),
+    ];
+    for (name, help, value) in gauges {
+      out.gauge(name, help, &labels, value);
+    }
+    crate::prometheus::counters_of(
+      out,
+      "gfs_fs",
+      "Filesystem counters, as `gfs inspect` reports them.",
+      &labels,
+      &report.stats,
+    );
+    crate::prometheus::requests(out, &workspace, &self.fs.trace);
+    crate::prometheus::control(out, &workspace, &self.fs.trace);
+    for (lock, waits) in [
+      ("overlay", self.overlay.lock_waits()),
+      ("inode_table", self.fs.inode_lock_waits()),
+    ] {
+      out.histogram(
+        "gfs_lock_wait_seconds",
+        "Acquisitions of a daemon lock that had to wait, and for how long. Uncontended ones are not counted.",
+        &[("workspace", &workspace), ("lock", lock)],
+        waits,
+      );
+    }
+  }
+
+  /// The operation log's host-wide counters, through this mount's switch.
+  pub fn oplog_status(&self) -> Option<crate::oplog::OpLogStatus> {
+    self.fs.trace.oplog().map(|oplog| oplog.status())
+  }
+
   pub fn inspect(&self) -> MountReport {
     let current = self.current.lock().expect("current pin");
     MountReport {
@@ -801,6 +877,8 @@ impl Mount {
         .map(|odb| odb.store.stats())
         .unwrap_or_default(),
       odb_job: self.fs.git().view_stats(),
+      heap_allocated: crate::heap::allocated(),
+      resident_anonymous: crate::heap::resident_anonymous(),
       live_inodes: self.fs.inode_counts().0,
       assigned_inodes: self.fs.inode_counts().1,
       listing_dirs: self.fs.listing_counts().0,
@@ -2489,9 +2567,11 @@ impl Mount {
   /// each is one a remount should be able to undo, so the record stays, marked
   /// `Released`. [`Mount::unmount`] is the one path that removes it.
   pub async fn shutdown(self: &Arc<Self>) {
-    if self.shutting_down.swap(true, Ordering::SeqCst) {
-      return;
-    }
+    self.teardown.get_or_init(|| self.tear_down()).await;
+  }
+
+  async fn tear_down(self: &Arc<Self>) {
+    self.shutting_down.store(true, Ordering::SeqCst);
     // Unpublish first: the job must stop being able to reach the mount before
     // the mount stops being able to serve it, or a read in flight sees ENOTCONN
     // rather than a missing workspace. With a direct mount the unmount below is
@@ -2566,46 +2646,79 @@ impl Mount {
 
   /// Serve the control socket until `Unmount` is received or the future is
   /// dropped.
+  ///
+  /// Each connection is its own task. Serving them one at a time let one slow
+  /// request hold every other caller in the listen backlog: on 2026-10-09 an
+  /// `FsMonitorChanges` from a `git status` hook took minutes under load, and
+  /// `gfs unmount` waited behind it for eight. `Unmount` stops the accept loop
+  /// once its reply is written; requests already in flight finish on their own
+  /// tasks.
   pub async fn serve_control(
     self: Arc<Self>,
     listener: tokio::net::UnixListener,
   ) -> Result<(), GfsError> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
+    let (unmounted, mut stop) = tokio::sync::watch::channel(false);
     loop {
-      let Ok((stream, _)) = listener.accept().await else {
-        continue;
-      };
-      let daemon = Arc::clone(&self);
-      let (reader, mut writer) = tokio::io::split(stream);
-      let mut lines = BufReader::new(reader).lines();
-      let Ok(Some(line)) = lines.next_line().await else {
-        continue;
-      };
-      let response = match serde_json::from_str::<Request>(&line) {
-        Ok(request) => daemon.handle(request).await,
-        Err(e) => Response::from_error(&GfsError::invalid(format!(
-          "unrecognized control request: {e}"
-        ))),
-      };
-      let stop = matches!(response, Response::Unmounted);
-      // A response that will not encode still has to produce a line. Dropping it
-      // silently closes the connection, and the caller sees only "the daemon
-      // closed the control connection without replying" — which names the
-      // transport for a fault that is entirely in the payload.
-      let encoded = serde_json::to_string(&response).unwrap_or_else(|e| {
-        tracing::error!(error = %e, "a control response could not be encoded");
-        serde_json::to_string(&Response::from_error(&GfsError::internal(format!(
-          "the daemon could not encode its response: {e}"
-        ))))
-        .expect("an error response encodes")
-      });
-      let _ = writer.write_all(format!("{encoded}\n").as_bytes()).await;
-      let _ = writer.flush().await;
-      if stop {
-        return Ok(());
+      tokio::select! {
+        accepted = listener.accept() => {
+          let Ok((stream, _)) = accepted else {
+            continue;
+          };
+          let daemon = Arc::clone(&self);
+          let unmounted = unmounted.clone();
+          tokio::spawn(async move {
+            if daemon.serve_connection(stream).await {
+              let _ = unmounted.send(true);
+            }
+          });
+        }
+        _ = stop.wait_for(|&stop| stop) => return Ok(()),
       }
     }
+  }
+
+  /// One control request and its reply. True when the request was `Unmount`.
+  async fn serve_connection(self: &Arc<Self>, stream: tokio::net::UnixStream) -> bool {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let peer = stream.peer_cred().ok();
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut lines = BufReader::new(reader).lines();
+    let Ok(Some(line)) = lines.next_line().await else {
+      return false;
+    };
+    let response = match serde_json::from_str::<Request>(&line) {
+      Ok(request) => {
+        let name = request.name();
+        let started = std::time::Instant::now();
+        let response = self.handle(request).await;
+        self.fs.trace.control(
+          name,
+          started.elapsed(),
+          peer.map_or(0, |p| p.uid()),
+          peer.and_then(|p| p.pid()).map_or(0, |pid| pid as u32),
+        );
+        response
+      }
+      Err(e) => Response::from_error(&GfsError::invalid(format!(
+        "unrecognized control request: {e}"
+      ))),
+    };
+    let stop = matches!(response, Response::Unmounted);
+    // A response that will not encode still has to produce a line. Dropping it
+    // silently closes the connection, and the caller sees only "the daemon
+    // closed the control connection without replying" — which names the
+    // transport for a fault that is entirely in the payload.
+    let encoded = serde_json::to_string(&response).unwrap_or_else(|e| {
+      tracing::error!(error = %e, "a control response could not be encoded");
+      serde_json::to_string(&Response::from_error(&GfsError::internal(format!(
+        "the daemon could not encode its response: {e}"
+      ))))
+      .expect("an error response encodes")
+    });
+    let _ = writer.write_all(format!("{encoded}\n").as_bytes()).await;
+    let _ = writer.flush().await;
+    stop
   }
 
   async fn handle(self: &Arc<Self>, request: Request) -> Response {
@@ -2769,6 +2882,29 @@ impl Mount {
           },
           Err(e) => Response::from_error(&e),
         }
+      }
+      Request::OpLog {
+        action,
+        seconds,
+        pid,
+        max_bytes,
+      } => {
+        let Some(oplog) = self.fs.trace.oplog() else {
+          return Response::from_error(&GfsError::new(
+            ErrorCode::FailedPrecondition,
+            "this host keeps no operation log",
+          ));
+        };
+        match action {
+          crate::control::OpLogAction::Start => oplog.start(
+            seconds.map_or(crate::oplog::DEFAULT_WINDOW, Duration::from_secs),
+            pid,
+            max_bytes,
+          ),
+          crate::control::OpLogAction::Stop => oplog.stop(),
+          crate::control::OpLogAction::Status => {}
+        }
+        Response::OpLog(Box::new(oplog.status()))
       }
       Request::Unmount => {
         self.unmount().await;

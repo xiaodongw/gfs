@@ -24,6 +24,7 @@ pub mod entry;
 pub mod error;
 pub mod glob;
 pub mod ids;
+pub mod latency;
 pub mod lfs;
 pub mod limits;
 pub mod oid;

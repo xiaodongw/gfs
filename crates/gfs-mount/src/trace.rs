@@ -26,8 +26,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use gfs_types::BytePath;
+
+use crate::oplog::{OpLog, Record};
 
 /// Recent requests kept in the ring.
 pub const RING_CAPACITY: usize = 16_384;
@@ -82,7 +86,7 @@ struct Slot {
 }
 
 struct Process {
-  comm: String,
+  comm: Arc<str>,
   total: u64,
   ops: [u64; OPS],
   negative_lookups: u64,
@@ -132,12 +136,58 @@ pub struct TraceReport {
   pub processes: Vec<ProcessCount>,
 }
 
+pub use gfs_types::latency::{Latency, BUCKETS_MICROS};
+
+/// Where a request was: the merged tree, or the `.git` passthrough.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Area {
+  Tree,
+  Git,
+}
+
+impl Area {
+  pub const ALL: [Area; 2] = [Area::Tree, Area::Git];
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Area::Tree => "tree",
+      Area::Git => "git",
+    }
+  }
+}
+
+/// What a mount attaches once it knows its workspace: the label its records
+/// carry, the operation log, and how to turn an inode into a path. Absent in
+/// a filesystem nothing mounted, which then records only the ring and the
+/// counts.
+pub struct Observer {
+  pub workspace: Arc<str>,
+  pub oplog: Option<OpLog>,
+  /// The inode's current path; called only for a request being logged.
+  pub resolve: Box<dyn Fn(u64) -> Option<BytePath> + Send + Sync>,
+}
+
+impl std::fmt::Debug for Observer {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Observer")
+      .field("workspace", &self.workspace)
+      .field("oplog", &self.oplog)
+      .finish_non_exhaustive()
+  }
+}
+
 pub struct RequestTrace {
   seq: AtomicU64,
   count: [AtomicU64; OPS],
   micros: [AtomicU64; OPS],
+  /// Indexed `op * 2 + area`.
+  latency: Box<[Latency]>,
+  negative: AtomicU64,
+  /// Control-socket requests by name. Rare enough for a lock.
+  control: Mutex<HashMap<&'static str, Arc<Latency>>>,
   ring: Mutex<Box<[Option<Slot>]>>,
   processes: Mutex<Processes>,
+  observer: OnceLock<Observer>,
 }
 
 #[derive(Default)]
@@ -159,29 +209,118 @@ impl Default for RequestTrace {
       seq: AtomicU64::new(0),
       count: std::array::from_fn(|_| AtomicU64::new(0)),
       micros: std::array::from_fn(|_| AtomicU64::new(0)),
+      latency: (0..OPS * Area::ALL.len()).map(|_| Latency::default()).collect(),
+      negative: AtomicU64::new(0),
+      control: Mutex::default(),
       ring: Mutex::new(vec![None; RING_CAPACITY].into_boxed_slice()),
       processes: Mutex::default(),
+      observer: OnceLock::new(),
     }
   }
 }
 
 impl RequestTrace {
   /// Open the span for one request. It records when dropped.
-  pub fn span(self: &Arc<Self>, op: Op, ino: u64, tid: u32) -> Span {
+  pub fn span(self: &Arc<Self>, op: Op, ino: u64, tid: u32, uid: u32) -> Span {
     Span {
       trace: Arc::clone(self),
       op,
       ino,
       tid,
+      uid,
       start: Instant::now(),
       flags: 0,
+      name: None,
+      to: None,
+      bytes: None,
     }
   }
 
-  fn record(&self, op: Op, ino: u64, tid: u32, micros: u32, flags: u8) {
+  /// Called once, by the mount that owns this filesystem.
+  pub fn attach(&self, observer: Observer) {
+    let _ = self.observer.set(observer);
+  }
+
+  pub fn oplog(&self) -> Option<&OpLog> {
+    self.observer.get().and_then(|o| o.oplog.as_ref())
+  }
+
+  pub fn workspace(&self) -> Option<&str> {
+    self.observer.get().map(|o| &*o.workspace)
+  }
+
+  /// The latency of `op` in `area`, for the metrics.
+  pub fn latency(&self, op: Op, area: Area) -> &Latency {
+    &self.latency[op as usize * 2 + area as usize]
+  }
+
+  /// Lookups answered "no such name".
+  pub fn negative_lookups(&self) -> u64 {
+    self.negative.load(Ordering::Relaxed)
+  }
+
+  /// Control requests by name, with their latency.
+  pub fn control_latency(&self) -> Vec<(&'static str, Arc<Latency>)> {
+    let control = self.control.lock().expect("control latency");
+    let mut all: Vec<_> = control.iter().map(|(k, v)| (*k, Arc::clone(v))).collect();
+    all.sort_unstable_by_key(|(name, _)| *name);
+    all
+  }
+
+  /// One control-socket request, from the process `pid` (as the socket's peer
+  /// credentials name it).
+  pub fn control(&self, request: &'static str, elapsed: Duration, uid: u32, pid: u32) {
+    let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    let latency = Arc::clone(
+      self
+        .control
+        .lock()
+        .expect("control latency")
+        .entry(request)
+        .or_default(),
+    );
+    latency.observe(micros);
+    let Some(observer) = self.observer.get() else {
+      return;
+    };
+    let Some(oplog) = &observer.oplog else {
+      return;
+    };
+    if let Some(which) = oplog.wants(micros, pid) {
+      let (_, comm) = process_of(pid);
+      let op = format!("control:{request}");
+      oplog.write(
+        which,
+        &Record {
+          time: crate::oplog::now(),
+          workspace: &observer.workspace,
+          op: &op,
+          ino: None,
+          path: None,
+          to: None,
+          uid,
+          pid,
+          tid: pid,
+          comm: &comm,
+          us: micros,
+          bytes: None,
+          negative: false,
+          git: false,
+        },
+      );
+    }
+  }
+
+  fn record(&self, span: &Span, micros: u32) {
+    let (op, ino, tid, flags) = (span.op, span.ino, span.tid, span.flags);
     let i = op as usize;
     self.count[i].fetch_add(1, Ordering::Relaxed);
     self.micros[i].fetch_add(u64::from(micros), Ordering::Relaxed);
+    let area = if flags & GIT != 0 { Area::Git } else { Area::Tree };
+    self.latency(op, area).observe(u64::from(micros));
+    if flags & NEGATIVE != 0 {
+      self.negative.fetch_add(1, Ordering::Relaxed);
+    }
 
     let mut processes = self.processes.lock().expect("trace processes");
     let pid = match processes.threads.get(&tid) {
@@ -210,7 +349,7 @@ impl RequestTrace {
           processes.by_pid.insert(
             pid,
             Process {
-              comm,
+              comm: comm.into(),
               total: 0,
               ops: [0; OPS],
               negative_lookups: 0,
@@ -221,6 +360,12 @@ impl RequestTrace {
         pid
       }
     };
+    let logged = self
+      .observer
+      .get()
+      .and_then(|o| Some((o, o.oplog.as_ref()?)))
+      .and_then(|(o, oplog)| Some((o, oplog, oplog.wants(u64::from(micros), pid)?)));
+    let mut comm = None;
     // Present unless it was evicted while its threads stayed mapped; a
     // process that quiet does not need counting.
     if let Some(process) = processes.by_pid.get_mut(&pid) {
@@ -232,19 +377,61 @@ impl RequestTrace {
       if flags & GIT != 0 {
         process.git += 1;
       }
+      if logged.is_some() {
+        comm = Some(Arc::clone(&process.comm));
+      }
     }
     drop(processes);
 
     let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-    let mut ring = self.ring.lock().expect("trace ring");
-    ring[(seq % RING_CAPACITY as u64) as usize] = Some(Slot {
-      seq,
-      op,
-      ino,
-      pid,
-      micros,
-      flags,
-    });
+    {
+      let mut ring = self.ring.lock().expect("trace ring");
+      ring[(seq % RING_CAPACITY as u64) as usize] = Some(Slot {
+        seq,
+        op,
+        ino,
+        pid,
+        micros,
+        flags,
+      });
+    }
+
+    // Outside every lock: resolving a path takes the inode table's.
+    if let Some((observer, oplog, which)) = logged {
+      let named = |parent: u64, name: Option<&[u8]>| {
+        let path = (observer.resolve)(parent)?;
+        Some(match name {
+          Some(name) => path.join(name),
+          None => path,
+        })
+      };
+      let lossy = |p: BytePath| String::from_utf8_lossy(p.as_bytes()).into_owned();
+      let path = named(ino, span.name.as_deref()).map(lossy);
+      let to = span
+        .to
+        .as_ref()
+        .and_then(|(parent, name)| named(*parent, Some(name)))
+        .map(lossy);
+      oplog.write(
+        which,
+        &Record {
+          time: crate::oplog::now(),
+          workspace: &observer.workspace,
+          op: op.as_str(),
+          ino: Some(ino),
+          path,
+          to,
+          uid: span.uid,
+          pid,
+          tid,
+          comm: comm.as_deref().unwrap_or(""),
+          us: u64::from(micros),
+          bytes: span.bytes,
+          negative: flags & NEGATIVE != 0,
+          git: flags & GIT != 0,
+        },
+      );
+    }
   }
 
   pub fn report(&self, top: usize) -> TraceReport {
@@ -284,7 +471,7 @@ impl RequestTrace {
       .iter()
       .map(|(pid, p)| ProcessCount {
         pid: *pid,
-        comm: p.comm.clone(),
+        comm: p.comm.to_string(),
         total: p.total,
         negative_lookups: p.negative_lookups,
         git: p.git,
@@ -311,10 +498,15 @@ impl RequestTrace {
 pub struct Span {
   trace: Arc<RequestTrace>,
   op: Op,
+  /// The inode the request named: for a name-taking request, the parent.
   ino: u64,
   tid: u32,
+  uid: u32,
   start: Instant,
   flags: u8,
+  name: Option<Box<[u8]>>,
+  to: Option<(u64, Box<[u8]>)>,
+  bytes: Option<u64>,
 }
 
 impl Span {
@@ -327,14 +519,28 @@ impl Span {
   pub fn git(&mut self) {
     self.flags |= GIT;
   }
+
+  /// The name a name-taking request gave under its parent.
+  pub fn name(&mut self, name: &[u8]) {
+    self.name = Some(name.into());
+  }
+
+  /// The second name of a `rename` or `link`, under its own parent.
+  pub fn to(&mut self, parent: u64, name: &[u8]) {
+    self.to = Some((parent, name.into()));
+  }
+
+  /// Bytes the request asked to read or write.
+  pub fn bytes(&mut self, bytes: u64) {
+    self.bytes = Some(bytes);
+  }
 }
 
 impl Drop for Span {
   fn drop(&mut self) {
     let micros = u32::try_from(self.start.elapsed().as_micros()).unwrap_or(u32::MAX);
-    self
-      .trace
-      .record(self.op, self.ino, self.tid, micros, self.flags);
+    let trace = Arc::clone(&self.trace);
+    trace.record(self, micros);
   }
 }
 
