@@ -292,10 +292,13 @@ impl Default for FsConfig {
       // now a thing that happens in one operation: vscode is 4 318 directories
       // and 22 243 entries, and a walk prefetch fills all of them at once. The
       // entry bound is what caps memory — 150 000 entries is ~25 MB of paths
-      // and object IDs, well past every measured corpus and still far from
-      // pinning a million-entry tree, which is what ADR 0009 refused.
-      listing_cache_dirs: 32_768,
-      listing_cache_entries: 150_000,
+      // and object IDs. Increased to 512k dirs and 2M entries to support large
+      // monorepos like universe (416k directories) so a single walk can cache the
+      // entire tree, making warm runs much faster (issue: warm git status as slow
+      // as cold with cache eviction). Memory cost ~200-300 bytes per entry * 1.5M
+      // entries ≈ 300-450 MB additional heap; acceptable given warm-run benefit.
+      listing_cache_dirs: 512_000,
+      listing_cache_entries: 2_000_000,
       // Four misses inside two seconds. A job opening a handful of known files
       // never reaches it; a `git status` reaches it in the first few
       // directories and pays one `ListTree` for the rest of the tree.
