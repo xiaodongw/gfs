@@ -364,6 +364,67 @@ async fn the_answer_is_a_delta_and_a_quiet_status_rewrites_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_stays_a_delta_after_the_vanished_cap() {
+  // A build that creates and deletes more temporaries than the journal keeps
+  // names for used to turn every later answer into "rescan everything": Git
+  // then lstat'd every index entry on every status, forever -- 3 to 88 s per
+  // status on universe, the 2026-10-09 storm. The cap only bounds what a
+  // token from another instance can be told; this instance's tokens still get
+  // the exact delta, deletions included.
+  install_hook_on_path();
+  let backend = Backend::start("basic").await;
+  let job = Job::start(&backend, "main").await;
+  let hook = job.workspace.join(".git/hooks/gfs-fsmonitor");
+  let ask = |token: &str| {
+    let out = std::process::Command::new(&hook)
+      .current_dir(&job.workspace)
+      .args(["2", token])
+      .output()
+      .unwrap();
+    let mut fields = out.stdout.split(|b| *b == 0);
+    let token = String::from_utf8_lossy(fields.next().unwrap_or_default()).into_owned();
+    let mut paths: Vec<String> = fields
+      .filter(|f| !f.is_empty())
+      .map(|f| String::from_utf8_lossy(f).into_owned())
+      .collect();
+    paths.sort();
+    (token, paths)
+  };
+
+  let ws = job.workspace.clone();
+  on_fs({
+    let ws = ws.clone();
+    move || std::fs::write(ws.join("kept.txt"), b"kept\n").unwrap()
+  })
+  .await;
+  let (t0, _) = ask("");
+  on_fs({
+    let ws = ws.clone();
+    move || {
+      let scratch = ws.join("scratch");
+      std::fs::create_dir(&scratch).unwrap();
+      for i in 0..gfs_overlay::journal::VANISHED_LIMIT + 100 {
+        std::fs::write(scratch.join(format!("t{i}")), b"t").unwrap();
+      }
+      std::fs::remove_dir_all(&scratch).unwrap();
+    }
+  })
+  .await;
+  let (t1, paths) = ask(&t0);
+  assert!(!paths.iter().any(|p| p == "/"), "a delta, not a rescan");
+  assert!(paths.iter().any(|p| p == "scratch/t0"), "the deletions are named");
+  on_fs({
+    let ws = ws.clone();
+    move || std::fs::remove_file(ws.join("kept.txt")).unwrap()
+  })
+  .await;
+  let (t2, paths) = ask(&t1);
+  assert_eq!(paths, vec!["kept.txt".to_owned()], "only what changed since t1");
+  let (_, paths) = ask(&t2);
+  assert!(paths.is_empty(), "{paths:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gfs_switch_carries_edits_the_two_commits_agree_on() {
   // Git's rule: a local change travels when its path is the same in both
   // commits; otherwise the switch is refused and nothing moves. `main` and

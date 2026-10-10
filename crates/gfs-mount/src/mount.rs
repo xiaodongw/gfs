@@ -2053,15 +2053,18 @@ impl Mount {
     // would stall every other request on the daemon.
     let answer = tokio::task::spawn_blocking(move || {
       let (vanished, overflow) = overlay.vanished();
-      if !overflow {
-        if let Some((sequence, paths)) = delta_from.and_then(|after| overlay.changes_since(after)) {
-          let paths = paths
-            .iter()
-            .map(|p| String::from_utf8_lossy(p.as_bytes()).into_owned())
-            .collect();
-          return Ok((sequence, paths, false));
-        }
+      // Try incremental changes whenever we have a previous token from this instance.
+      // Gone paths are now stamped even after overflow (lib.rs), so changes_since
+      // returns complete answers throughout the overlay's lifetime.
+      if let Some((sequence, paths)) = delta_from.and_then(|after| overlay.changes_since(after)) {
+        let paths = paths
+          .iter()
+          .map(|p| String::from_utf8_lossy(p.as_bytes()).into_owned())
+          .collect();
+        return Ok((sequence, paths, false));
       }
+      // Fallback: full scan needed when the caller's token is from a different
+      // instance or generation (e.g., after daemon restart or `gfs switch`).
       // Read before the status, so a mutation racing this answer is either in
       // the list or after the token: listed twice is fine, never missed.
       let sequence = overlay.sequence();

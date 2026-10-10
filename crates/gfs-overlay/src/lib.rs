@@ -1050,11 +1050,14 @@ impl Overlay {
         inner.vanished.remove(path);
       }
       for path in &delta.gone {
-        // Stamp the path as it enters vanished.
-        if stamp {
-          inner.stamps.insert(path.clone(), current_sequence);
-        }
         inner.vanished.insert(path.clone());
+      }
+    }
+    // Stamp gone paths regardless of overflow: changes_since() needs them in stamps
+    // to report deletions on every fsmonitor call, not just before the first overflow.
+    for path in &delta.gone {
+      if stamp {
+        inner.stamps.insert(path.clone(), current_sequence);
       }
     }
     for change in &changes {
