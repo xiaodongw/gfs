@@ -327,13 +327,73 @@ fn observer(fs: &Arc<Gfs>, workspace: &Path, config: &FsConfig) -> crate::trace:
   }
 }
 
+/// Get the device minor of a FUSE mountpoint by reading st_dev from the mounted path.
+///
+/// This is recorded at mount time so that fusectl abort can be used during cleanup
+/// if the session thread doesn't exit (phase 2 of bug fix for leaked sessions).
+fn get_fuse_device_minor(mountpoint: &std::path::Path) -> Result<u32, GfsError> {
+  use std::os::unix::fs::MetadataExt;
+  let stat = std::fs::metadata(mountpoint)
+    .map_err(|e| GfsError::internal(format!("stat of mountpoint failed: {e}")))?;
+  let dev = stat.dev();
+  // On Linux, FUSE device minor is extractable from st_dev for the root of a FUSE mount.
+  // The minor is the lower 20 bits; major is the upper bits. FUSE uses major 10.
+  let minor = (dev & 0xFFFFF) as u32;
+  Ok(minor)
+}
+
+/// Attempt to abort a FUSE connection by writing to /sys/fs/fuse/connections/<minor>/abort.
+///
+/// This forces an immediate abort of the FUSE connection, releasing all pending requests
+/// and causing the session thread to exit. Used when a lazy unmount doesn't complete
+/// within the timeout (phase 2 of bug fix for leaked sessions).
+fn abort_fuse_connection(minor: u32) -> Result<(), GfsError> {
+  let abort_path = format!("/sys/fs/fuse/connections/{minor}/abort");
+  match std::fs::write(&abort_path, b"1") {
+    Ok(()) => {
+      tracing::info!(minor, "FUSE connection aborted via fusectl");
+      Ok(())
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      // fusectl not mounted or this connection doesn't exist; log and continue.
+      tracing::warn!(
+        minor,
+        error = %e,
+        "could not find FUSE connection via fusectl (fusectl might not be mounted)"
+      );
+      Ok(())
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+      // Not the mounting user; this should not happen since we should be running
+      // as the user that mounted, but log it in case.
+      tracing::warn!(
+        minor,
+        error = %e,
+        "permission denied writing to FUSE connection (abort requires the mounting user)"
+      );
+      Ok(())
+    }
+    Err(e) => Err(GfsError::internal(format!(
+      "writing to FUSE abort for minor {minor}: {e}"
+    ))),
+  }
+}
+
 /// Unmount, and force it if the kernel will not cooperate in time.
 ///
 /// The lazy unmount detaches the mount point immediately and lets the kernel
 /// release it once the last descriptor closes, which is exactly the semantics a
 /// teardown wants: the workspace stops being reachable now, and the process that
 /// is still reading finishes reading.
-async fn unmount_session(session: fuser::BackgroundSession, mountpoint: PathBuf) {
+///
+/// If the session thread doesn't exit after the lazy unmount timeout, attempt to
+/// abort the FUSE connection via fusectl to force the thread to exit (phase 2 of
+/// bug fix for leaked sessions).
+async fn unmount_session(
+  session: fuser::BackgroundSession,
+  mountpoint: PathBuf,
+  dev_minor: Option<u32>,
+) {
   let mut joined = Box::pin(tokio::task::spawn_blocking(move || {
     session.umount_and_join()
   }));
@@ -353,8 +413,35 @@ async fn unmount_session(session: fuser::BackgroundSession, mountpoint: PathBuf)
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::null())
     .status();
-  if tokio::time::timeout(UNMOUNT_TIMEOUT, joined).await.is_err() {
-    tracing::error!("the FUSE session thread did not exit even after a lazy unmount");
+  if tokio::time::timeout(UNMOUNT_TIMEOUT, &mut joined).await.is_err() {
+    tracing::error!(
+      mountpoint = %mountpoint.display(),
+      "the FUSE session thread did not exit even after a lazy unmount; attempting abort via fusectl"
+    );
+    // Try to abort the FUSE connection to force the session thread to exit.
+    // This is the phase 2 fix: when nothing visible holds the mount, fusectl
+    // abort releases reader threads blocked in fuse_dev_do_read.
+    let minor = match dev_minor {
+      Some(m) => Some(m),
+      None => get_fuse_device_minor(&mountpoint).ok(),
+    };
+    if let Some(minor) = minor {
+      if let Err(e) = abort_fuse_connection(minor) {
+        tracing::warn!(minor, error = %e.message, "could not abort FUSE connection");
+      }
+    } else {
+      tracing::warn!(
+        mountpoint = %mountpoint.display(),
+        "could not determine FUSE device minor for abort"
+      );
+    }
+    // After abort, wait a bit longer for the session thread to exit.
+    if tokio::time::timeout(UNMOUNT_TIMEOUT, &mut joined).await.is_err() {
+      tracing::error!(
+        mountpoint = %mountpoint.display(),
+        "the FUSE session thread still did not exit even after abort via fusectl"
+      );
+    }
   }
 }
 
@@ -431,6 +518,9 @@ pub struct Mount {
   /// socket serves requests concurrently -- answers only once the first's
   /// unmount is really done, never before it.
   teardown: tokio::sync::OnceCell<()>,
+  /// The FUSE connection device minor, recorded at mount time for use in
+  /// fusectl abort during cleanup (phase 2 of bug fix for leaked sessions).
+  fuse_dev_minor: Mutex<Option<u32>>,
 }
 
 impl std::fmt::Debug for Mount {
@@ -626,6 +716,10 @@ impl Mount {
     fs.set_notifier(session.notifier());
     publisher.publish()?;
 
+    // Record the FUSE connection device minor after mounting, for use in fusectl
+    // abort during cleanup (phase 2 of bug fix for leaked sessions).
+    let fuse_dev_minor = get_fuse_device_minor(&publisher.mountpoint()).ok();
+
     let mount = Arc::new(Mount {
       cache,
       odb,
@@ -643,6 +737,7 @@ impl Mount {
       work_branch: Mutex::new(None),
       prewarm: (config.prewarm && config.local_clone.is_some())
         .then(|| Arc::new(Prewarm::default())),
+      fuse_dev_minor: Mutex::new(fuse_dev_minor),
       config,
     });
     mount.persist()?;
@@ -2587,8 +2682,9 @@ impl Mount {
     // deadlocks on its own shutdown.
     let session = self.session.lock().expect("fuse session").take();
     let mountpoint = self.publisher.mountpoint().to_path_buf();
+    let dev_minor = self.fuse_dev_minor.lock().expect("fuse device minor").clone();
     if let Some(session) = session {
-      unmount_session(session, mountpoint.clone()).await;
+      unmount_session(session, mountpoint.clone(), dev_minor).await;
     }
     let (client, monitor) = {
       let current = self.current.lock().expect("current pin");
