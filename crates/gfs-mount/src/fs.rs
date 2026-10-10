@@ -230,9 +230,10 @@ pub struct FsConfig {
   /// it.
   pub zero_message_open: ZeroMessageOpen,
   /// Answer `opendir` with `ENOSYS` too, under zero-message open: no
-  /// `opendir`/`releasedir` per directory, and every `readdir` rebuilds the
-  /// listing from the inode. Off by default -- a handle is what keeps a
-  /// listing's offsets stable while it is paged.
+  /// `opendir`/`releasedir` per directory. On by default when zero-message open
+  /// is enabled, since stable readdir offsets (implemented via per-name cookies)
+  /// now keep offsets stable across rebuilds. Set to `false` with
+  /// `--zero-message-opendir false` / `GFS_ZERO_MESSAGE_OPENDIR=false` to disable.
   pub zero_message_opendir: bool,
   /// Where the operation log is written ([`crate::oplog`]); `None` writes
   /// none. The host daemon passes [`crate::oplog::default_dir`].
@@ -323,7 +324,7 @@ impl Default for FsConfig {
       hydration_budget_bytes: 1 << 30,
       writeback_cache: false,
       zero_message_open: ZeroMessageOpen::Auto,
-      zero_message_opendir: false,
+      zero_message_opendir: true,
       oplog_dir: None,
       slow_request: crate::oplog::DEFAULT_SLOW,
     }
