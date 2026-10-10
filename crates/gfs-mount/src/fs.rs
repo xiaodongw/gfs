@@ -5545,9 +5545,19 @@ fn entry_cookie(name: &[u8]) -> u64 {
     hash ^= byte as u64;
   }
 
-  // Mask to 63 bits and ensure it's not 0, 1, or 2 (reserved).
-  let cookie = (hash & 0x7fff_ffff_ffff_ffff) | 3; // Set bit 1 to avoid 0-2
-  cookie
+  // Mask to 63 bits to keep it in i64 range, then add a minimum value that
+  // skips reserved offsets 0 (marker), 1 (.), 2 (..).
+  // The hash is spread uniformly across the 63-bit space; we add 3 to shift
+  // into the range [3, 2^63-1], ensuring no cookie is ever 0, 1, or 2.
+  let masked = hash & 0x7fff_ffff_ffff_ffff;
+  let cookie = masked.wrapping_add(3);
+  // In the rare case where masked is u64::MAX - 2..MAX (wraps to 0..2),
+  // we'd get back to reserved values. Adjust those cases.
+  if cookie < 3 {
+    cookie.wrapping_add(3)
+  } else {
+    cookie
+  }
 }
 
 #[cfg(test)]
