@@ -1096,6 +1096,12 @@ fn print_report(report: &gfs_mount::control::MountReport) {
     "metadata   {} server requests, {} directory pages, {} listing hits",
     report.stats.metadata_requests, report.stats.directory_pages, report.stats.listing_hits
   );
+  // What the daemon keeps per name: every name the kernel ever looked up is
+  // numbered for the life of the mount, and the live ones carry a record.
+  println!(
+    "inodes     {} live, {} numbered; listings of {} directories ({} entries) cached",
+    report.live_inodes, report.assigned_inodes, report.listing_dirs, report.listing_entries
+  );
   // The prefetch line answers "did reading the pattern pay off": listings
   // filled by a recursive fetch are the round trips a walk did not make, and
   // prefetched bytes are what speculation cost.

@@ -135,6 +135,10 @@ fuser = "0.18"
 # the two must never be reachable through one generic call.
 sha1 = "0.10"
 libc = "0.2"
+# The inode table's `(parent, name)` index stores only inode numbers and
+# reads each key from the entry it names, so a name is held once; std's
+# `HashMap` has no such table. Already in the graph through `metrics-util`.
+hashbrown = { version = "0.16", default-features = false }
 
 # The mount's snapshot source is a trait object with async methods, so every
 # implementation -- the wire client and the local clone -- is swappable behind

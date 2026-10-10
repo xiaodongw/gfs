@@ -6,23 +6,42 @@
 //! keyed on `(device, inode)` between jobs misses rather than producing a stale
 //! hit.
 //!
-//! # Two maps, with different lifetimes, and that is the point
+//! # Names, with different lifetimes from records, and that is the point
 //!
-//! * `by_path` maps a path to its inode number and is **never** pruned. This is
-//!   what makes an inode number stable: a path that is looked up, forgotten, and
-//!   looked up again gets the same number both times.
-//! * `records` holds the metadata behind a live inode and **is** pruned when the
-//!   kernel's lookup count reaches zero and no descriptor is open.
+//! * Every number ever handed out keeps a **name**: its parent's number and
+//!   its own last path component. Names are **never** pruned, and an index
+//!   from `(parent, name)` to the number is what makes a number stable: a path
+//!   that is looked up, forgotten, and looked up again gets the same number
+//!   both times.
+//! * A **record** -- the metadata behind a live inode and the kernel's counts
+//!   -- hangs off the name and **is** dropped when the kernel's lookup count
+//!   reaches zero and no descriptor is open.
 //!
-//! Keeping only one map would force a choice between the two properties. Pruning
-//! both would let a re-looked-up path acquire a different inode number mid-job,
-//! which is exactly the stale-hit hazard the design calls out. Pruning neither
-//! would make a full tree walk retain every entry's metadata for the life of the
-//! mount, and a monorepo has millions of them.
+//! Keeping only one of the two would force a choice between the properties.
+//! Pruning names would let a re-looked-up path acquire a different inode number
+//! mid-job, which is exactly the stale-hit hazard the design calls out. Keeping
+//! every record would make a full tree walk retain every entry's metadata for
+//! the life of the mount, and a monorepo has millions of them.
+//!
+//! # Why a name is a component and not a path
+//!
+//! Memory (plans/20261001-1858-lessons-from-peer-systems.md, Phase 4). The
+//! table used to key a map by each path's full bytes and keep a second copy of
+//! the path, and a third inside the base entry, in every record. After an
+//! `lstat` walk of universe (1.80M names, all held by the kernel) that was
+//! 1.08 GB of the daemon's 2.0 GB of anonymous memory: 139 bytes per name for
+//! the path map, 459 per live record. A component, a parent number and a
+//! compact record cost a fraction of that (see the plan for the measured
+//! figures). A path is rebuilt by walking the parents, which are never pruned
+//! and are a handful of levels deep; that costs what cloning the stored path
+//! used to.
+//!
+//! It also makes a directory rename move one name: everything under it follows
+//! its parent number, as it does in the kernel's dentry tree.
 //!
 //! Because a number is never reused for a different path, the FUSE generation is
-//! always zero. Generations exist to disambiguate a reused inode number; there is
-//! nothing to disambiguate here.
+//! zero unless a re-pin changed a regular file's bytes (see
+//! [`Record::generation`]).
 //!
 //! # Why `.git` shares the table
 //!
@@ -32,8 +51,9 @@
 //! to before it can answer.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 
-use gfs_types::{BytePath, EntryKind, TreeEntryInfo};
+use gfs_types::{BytePath, EntryKind, HashAlgorithm, ObjectId, TreeEntryInfo};
 
 use gfs_overlay::OverlayEntry;
 
@@ -69,11 +89,6 @@ impl Node {
     matches!(self, Node::Odb(_))
   }
 
-  /// The inode number the node insists on, if it has one of its own.
-  ///
-  /// An overlay row carries its number in the journal, so it survives a daemon
-  /// restart and a rename. Base entries have no opinion and take whatever the
-  /// table's counter hands them.
   /// A regular file, which is the one kind whose size the kernel owns under
   /// writeback caching (see `Record::generation`).
   pub fn is_regular_file(&self) -> bool {
@@ -98,6 +113,11 @@ impl Node {
     }
   }
 
+  /// The inode number the node insists on, if it has one of its own.
+  ///
+  /// An overlay row carries its number in the journal, so it survives a daemon
+  /// restart and a rename. Base entries have no opinion and take whatever the
+  /// table's counter hands them.
   pub fn preferred_ino(&self) -> Option<u64> {
     match self {
       Node::Overlay(entry) => Some(entry.ino),
@@ -106,6 +126,8 @@ impl Node {
   }
 }
 
+/// A live inode, as the rest of the filesystem sees it: built from the table
+/// on each request, so the path is the inode's current one.
 #[derive(Clone, Debug)]
 pub struct Record {
   pub ino: u64,
@@ -117,32 +139,232 @@ pub struct Record {
   /// regular file over anything `getattr` says, and only a new generation
   /// makes it drop the inode and start over.
   pub generation: u64,
+}
+
+/// A base entry as a live record keeps it: the path is the name's, the object
+/// id inline. A [`TreeEntryInfo`] carries its own path and a heap-allocated
+/// object id, which was 230 of a live record's 459 bytes on universe.
+#[derive(Clone, Debug)]
+struct BaseEntry {
+  size: u64,
+  mode: u32,
+  kind: EntryKind,
+  algorithm: HashAlgorithm,
+  oid: [u8; 32],
+  /// What only symlinks (the target) and server-mode entries (a blob
+  /// ticket) have; `None` for nearly every entry.
+  extra: Option<Box<BaseExtra>>,
+}
+
+#[derive(Clone, Debug)]
+struct BaseExtra {
+  symlink_target: Option<Vec<u8>>,
+  blob_ticket: Option<String>,
+}
+
+impl BaseEntry {
+  fn of(entry: TreeEntryInfo) -> BaseEntry {
+    let mut oid = [0; 32];
+    let raw = entry.oid.as_bytes();
+    // An object id is at most 32 bytes (`HashAlgorithm::raw_len`).
+    oid[..raw.len()].copy_from_slice(raw);
+    let extra = (entry.symlink_target.is_some() || entry.blob_ticket.is_some()).then(|| {
+      Box::new(BaseExtra {
+        symlink_target: entry.symlink_target,
+        blob_ticket: entry.blob_ticket,
+      })
+    });
+    BaseEntry {
+      size: entry.size,
+      mode: entry.mode,
+      kind: entry.kind,
+      algorithm: entry.oid.algorithm(),
+      oid,
+      extra,
+    }
+  }
+
+  fn entry(&self, path: BytePath) -> TreeEntryInfo {
+    let raw = &self.oid[..self.algorithm.raw_len()];
+    TreeEntryInfo {
+      path,
+      kind: self.kind,
+      mode: self.mode,
+      oid: ObjectId::from_raw(self.algorithm, raw).expect("stored at its algorithm's length"),
+      size: self.size,
+      symlink_target: self.extra.as_ref().and_then(|e| e.symlink_target.clone()),
+      blob_ticket: self.extra.as_ref().and_then(|e| e.blob_ticket.clone()),
+    }
+  }
+}
+
+/// [`Node`] as a live record stores it.
+#[derive(Clone, Debug)]
+enum Stored {
+  Base(BaseEntry),
+  Overlay(Box<OverlayEntry>),
+  Git(GitMeta),
+  Odb(OdbNode),
+}
+
+impl Stored {
+  fn of(node: Node) -> Stored {
+    match node {
+      Node::Base(entry) => Stored::Base(BaseEntry::of(entry)),
+      Node::Overlay(entry) => Stored::Overlay(entry),
+      Node::Git(meta) => Stored::Git(meta),
+      Node::Odb(node) => Stored::Odb(node),
+    }
+  }
+
+  fn node(&self, path: &BytePath) -> Node {
+    match self {
+      Stored::Base(entry) => Node::Base(entry.entry(path.clone())),
+      Stored::Overlay(entry) => Node::Overlay(entry.clone()),
+      Stored::Git(meta) => Node::Git(*meta),
+      Stored::Odb(node) => Node::Odb(node.clone()),
+    }
+  }
+
+  /// The overlay content file this reads from, if it has one.
+  fn content(&self) -> Option<u64> {
+    match self {
+      Stored::Overlay(entry) => entry.content.local_id(),
+      _ => None,
+    }
+  }
+
+  fn is_regular_file(&self) -> bool {
+    match self {
+      Stored::Base(entry) => matches!(entry.kind, EntryKind::Regular | EntryKind::Executable),
+      Stored::Overlay(entry) => matches!(
+        entry.kind,
+        gfs_overlay::OverlayKind::Regular | gfs_overlay::OverlayKind::Executable
+      ),
+      Stored::Git(meta) => meta.kind == fuser::FileType::RegularFile,
+      Stored::Odb(node) => !node.is_dir(),
+    }
+  }
+
+  fn is_dir(&self) -> bool {
+    match self {
+      Stored::Base(entry) => matches!(entry.kind, EntryKind::Directory | EntryKind::Gitlink),
+      Stored::Overlay(entry) => entry.kind.is_dir(),
+      Stored::Git(meta) => meta.kind == fuser::FileType::Directory,
+      Stored::Odb(node) => node.is_dir(),
+    }
+  }
+}
+
+/// What the kernel holds an inode by, beside what backs it.
+#[derive(Debug)]
+struct Live {
+  node: Stored,
   /// The kernel's outstanding lookup count. Decremented by `forget`.
   lookups: u64,
+  /// See [`Record::generation`]. One per re-pin, so 32 bits is decades.
+  generation: u32,
   /// Open file and directory handles. An inode is not dropped while any exist,
   /// even at zero lookups: the kernel is entitled to forget a name while a
   /// descriptor obtained through it is still open.
   opens: u32,
 }
 
+/// A number's name, and its record while the kernel holds it.
+///
+/// `parent` 0 marks a number never handed out: no inode is numbered 0, and the
+/// root (whose parent is also 0) is told apart by its own number.
 #[derive(Debug, Default)]
+struct Entry {
+  parent: u64,
+  name: Box<[u8]>,
+  live: Option<Box<Live>>,
+}
+
+const PAGE_BITS: u32 = 12;
+const PAGE: usize = 1 << PAGE_BITS;
+/// Numbers below this live in pages indexed by number; the table hands its
+/// own out from 2 upward, so they are dense. Overlay numbers (from
+/// [`gfs_overlay::OVERLAY_INO_BASE`]) and anything else far out go in a map.
+const DENSE_LIMIT: u64 = 1 << 32;
+
+/// Entries by number: pages of 4 096 for the dense range, a map beyond it.
+/// Pages rather than one `Vec` so the table never copies a million entries to
+/// grow, and a gap in the numbering costs a page pointer, not a page.
+#[derive(Debug, Default)]
+struct Entries {
+  pages: Vec<Option<Box<[Entry]>>>,
+  sparse: HashMap<u64, Entry>,
+}
+
+impl Entries {
+  fn get(&self, ino: u64) -> Option<&Entry> {
+    let entry = if ino < DENSE_LIMIT {
+      let page = self.pages.get((ino >> PAGE_BITS) as usize)?.as_ref()?;
+      &page[(ino as usize) & (PAGE - 1)]
+    } else {
+      self.sparse.get(&ino)?
+    };
+    (entry.parent != 0 || ino == ROOT_INO).then_some(entry)
+  }
+
+  fn get_mut(&mut self, ino: u64) -> Option<&mut Entry> {
+    let entry = if ino < DENSE_LIMIT {
+      let page = self.pages.get_mut((ino >> PAGE_BITS) as usize)?.as_mut()?;
+      &mut page[(ino as usize) & (PAGE - 1)]
+    } else {
+      self.sparse.get_mut(&ino)?
+    };
+    (entry.parent != 0 || ino == ROOT_INO).then_some(entry)
+  }
+
+  /// The slot for `ino`, named or not, made if missing.
+  fn slot(&mut self, ino: u64) -> &mut Entry {
+    if ino < DENSE_LIMIT {
+      let index = (ino >> PAGE_BITS) as usize;
+      if self.pages.len() <= index {
+        self.pages.resize_with(index + 1, || None);
+      }
+      let page = self.pages[index]
+        .get_or_insert_with(|| (0..PAGE).map(|_| Entry::default()).collect());
+      &mut page[(ino as usize) & (PAGE - 1)]
+    } else {
+      self.sparse.entry(ino).or_default()
+    }
+  }
+
+  /// Every number with a live record.
+  fn live(&self) -> impl Iterator<Item = (u64, &Entry)> + '_ {
+    let dense = self.pages.iter().enumerate().flat_map(|(index, page)| {
+      page.iter().flat_map(move |page| {
+        page
+          .iter()
+          .enumerate()
+          .map(move |(slot, entry)| (((index << PAGE_BITS) + slot) as u64, entry))
+      })
+    });
+    dense
+      .chain(self.sparse.iter().map(|(ino, entry)| (*ino, entry)))
+      .filter(|(_, entry)| entry.live.is_some())
+  }
+}
+
+#[derive(Debug)]
 pub struct InodeTable {
-  by_path: HashMap<Vec<u8>, u64>,
-  records: HashMap<u64, Record>,
+  entries: Entries,
+  /// `(parent, name)` to number, for every name an entry has and no other
+  /// number has taken since (a rename over it, a re-numbering at seed). Holds
+  /// only numbers: the key is read from the entry, so a name is stored once.
+  index: hashbrown::HashTable<u64>,
+  hasher: RandomState,
   next: u64,
+  named: usize,
+  live: usize,
   /// Live records per overlay content id they read from. A content file a
   /// live record names must not be removed while the kernel can still read
   /// it by inode (zero-message open: no descriptor of the daemon's own keeps
   /// it alive), so the filesystem asks here before removing one.
   content_holders: HashMap<u64, u32>,
-}
-
-/// The overlay content file a node reads from, if it has one.
-fn content_of(node: &Node) -> Option<u64> {
-  match node {
-    Node::Overlay(entry) => entry.content.local_id(),
-    _ => None,
-  }
 }
 
 /// A kernel-cached name the daemon changed from behind the kernel: the dentry
@@ -166,46 +388,186 @@ fn split_parent(path: &[u8]) -> (&[u8], &[u8]) {
   }
 }
 
+/// How deep a parent chain may go before it is called broken. Far past any
+/// real tree (`PATH_MAX` is 4 096 bytes); only a cycle reaches it, and a
+/// rename into its own subtree is refused by the kernel before it gets here.
+const MAX_DEPTH: usize = 4096;
+
 impl InodeTable {
   /// Build a table whose root is the snapshot root.
   pub fn new(root: TreeEntryInfo) -> Self {
     let mut table = InodeTable {
-      by_path: HashMap::new(),
-      records: HashMap::new(),
+      entries: Entries::default(),
+      index: hashbrown::HashTable::new(),
+      hasher: RandomState::new(),
       next: ROOT_INO + 1,
+      named: 1,
+      live: 1,
       content_holders: HashMap::new(),
     };
-    table.by_path.insert(Vec::new(), ROOT_INO);
-    table.records.insert(
-      ROOT_INO,
-      Record {
-        ino: ROOT_INO,
-        path: BytePath::root(),
-        node: Node::Base(root),
-        generation: 0,
+    *table.entries.slot(ROOT_INO) = Entry {
+      parent: 0,
+      name: Box::default(),
+      live: Some(Box::new(Live {
+        node: Stored::of(Node::Base(root)),
         // The root is never forgotten by the kernel, and a `forget` for it would
         // otherwise be able to drop the record every other operation depends on.
         lookups: 1,
+        generation: 0,
         opens: 0,
-      },
-    );
+      })),
+    };
     table
   }
 
-  pub fn get(&self, ino: u64) -> Option<&Record> {
-    self.records.get(&ino)
+  fn key_hash(hasher: &RandomState, parent: u64, name: &[u8]) -> u64 {
+    hasher.hash_one((parent, name))
+  }
+
+  /// The number `name` has under `parent`, if it has one.
+  fn child(&self, parent: u64, name: &[u8]) -> Option<u64> {
+    let hash = Self::key_hash(&self.hasher, parent, name);
+    let entries = &self.entries;
+    self
+      .index
+      .find(hash, |ino| {
+        entries
+          .get(*ino)
+          .is_some_and(|e| e.parent == parent && *e.name == *name)
+      })
+      .copied()
+  }
+
+  /// Take `ino`'s name out of the index, if the index still gives it that
+  /// number. The entry keeps the name: it is what the inode's path is built
+  /// from while the kernel still holds it.
+  fn unindex(&mut self, ino: u64) {
+    let Some(entry) = self.entries.get(ino) else {
+      return;
+    };
+    let hash = Self::key_hash(&self.hasher, entry.parent, &entry.name);
+    if let Ok(found) = self.index.find_entry(hash, |i| *i == ino) {
+      found.remove();
+    }
+  }
+
+  /// Name `ino` as `name` under `parent` and index it. The caller has made
+  /// sure no other number holds that name.
+  fn name(&mut self, ino: u64, parent: u64, name: &[u8]) {
+    let slot = self.entries.slot(ino);
+    if slot.parent == 0 && ino != ROOT_INO {
+      self.named += 1;
+    }
+    slot.parent = parent;
+    slot.name = name.into();
+    let hash = Self::key_hash(&self.hasher, parent, name);
+    let (entries, hasher) = (&self.entries, &self.hasher);
+    self.index.insert_unique(hash, ino, |i| {
+      let e = entries.get(*i).expect("an indexed number is named");
+      Self::key_hash(hasher, e.parent, &e.name)
+    });
+  }
+
+  /// The number a path has, walking from the root one component at a time.
+  fn resolve(&self, path: &[u8]) -> Option<u64> {
+    let mut ino = ROOT_INO;
+    for component in path.split(|b| *b == b'/').filter(|c| !c.is_empty()) {
+      ino = self.child(ino, component)?;
+    }
+    Some(ino)
+  }
+
+  /// The number a path has, numbering it and any ancestor that has none yet.
+  fn resolve_or_number(&mut self, path: &[u8]) -> u64 {
+    let mut ino = ROOT_INO;
+    for component in path.split(|b| *b == b'/').filter(|c| !c.is_empty()) {
+      ino = match self.child(ino, component) {
+        Some(child) => child,
+        None => {
+          let fresh = self.next;
+          self.next += 1;
+          self.name(fresh, ino, component);
+          fresh
+        }
+      };
+    }
+    ino
+  }
+
+  /// The path `ino`'s name chain spells, root first.
+  fn path_of(&self, ino: u64) -> Option<BytePath> {
+    let mut names: Vec<&[u8]> = Vec::new();
+    let mut at = ino;
+    while at != ROOT_INO {
+      let entry = self.entries.get(at)?;
+      names.push(&entry.name);
+      at = entry.parent;
+      if names.len() > MAX_DEPTH {
+        return None;
+      }
+    }
+    let mut path = Vec::with_capacity(names.iter().map(|n| n.len() + 1).sum());
+    for name in names.iter().rev() {
+      if !path.is_empty() {
+        path.push(b'/');
+      }
+      path.extend_from_slice(name);
+    }
+    Some(BytePath::new(path))
+  }
+
+  /// Whether `ancestor` is `ino` or above it.
+  fn is_under(&self, ino: u64, ancestor: u64) -> bool {
+    let mut at = ino;
+    for _ in 0..=MAX_DEPTH {
+      if at == ancestor {
+        return true;
+      }
+      if at == ROOT_INO {
+        return false;
+      }
+      match self.entries.get(at) {
+        Some(entry) => at = entry.parent,
+        None => return false,
+      }
+    }
+    false
+  }
+
+  fn live_of(&self, ino: u64) -> Option<&Live> {
+    self.entries.get(ino)?.live.as_deref()
+  }
+
+  fn live_mut(&mut self, ino: u64) -> Option<&mut Live> {
+    self.entries.get_mut(ino)?.live.as_deref_mut()
+  }
+
+  fn record_of(&self, ino: u64) -> Option<Record> {
+    let live = self.live_of(ino)?;
+    let path = self.path_of(ino)?;
+    Some(Record {
+      ino,
+      node: live.node.node(&path),
+      path,
+      generation: u64::from(live.generation),
+    })
+  }
+
+  /// A live inode's record, built from the table.
+  pub fn get(&self, ino: u64) -> Option<Record> {
+    self.record_of(ino)
   }
 
   /// The number a path currently has, if it was ever numbered. After a
   /// rename over it or a re-pin, a record's path may name a different
   /// number: the record is then an inode the kernel holds with no name.
   pub fn ino_of_path(&self, path: &BytePath) -> Option<u64> {
-    self.by_path.get(path.as_bytes()).copied()
+    self.resolve(path.as_bytes())
   }
 
   /// Whether the kernel holds `ino` through a lookup it has not forgotten.
   pub fn is_held(&self, ino: u64) -> bool {
-    self.records.get(&ino).is_some_and(|r| r.lookups > 0)
+    self.live_of(ino).is_some_and(|live| live.lookups > 0)
   }
 
   /// Whether any live record reads from overlay content `id`.
@@ -213,14 +575,14 @@ impl InodeTable {
     self.content_holders.contains_key(&id)
   }
 
-  fn hold(&mut self, node: &Node) {
-    if let Some(id) = content_of(node) {
+  fn hold(&mut self, id: Option<u64>) {
+    if let Some(id) = id {
       *self.content_holders.entry(id).or_default() += 1;
     }
   }
 
-  fn unhold(&mut self, node: &Node) {
-    if let Some(id) = content_of(node) {
+  fn unhold(&mut self, id: Option<u64>) {
+    if let Some(id) = id {
       if let Some(count) = self.content_holders.get_mut(&id) {
         *count -= 1;
         if *count == 0 {
@@ -232,38 +594,34 @@ impl InodeTable {
 
   /// Point a live record at a new node, keeping the content index straight.
   fn set_node(&mut self, ino: u64, node: Node) {
-    let Some(record) = self.records.get_mut(&ino) else {
+    let Some(live) = self.live_mut(ino) else {
       return;
     };
-    let old = std::mem::replace(&mut record.node, node);
-    let new = content_of(&record.node);
-    if content_of(&old) != new {
-      self.unhold(&old);
-      if let Some(id) = new {
-        *self.content_holders.entry(id).or_default() += 1;
-      }
+    let old = std::mem::replace(&mut live.node, Stored::of(node));
+    let (old, new) = (old.content(), live.node.content());
+    if old != new {
+      self.unhold(old);
+      self.hold(new);
     }
   }
 
+  /// Drop a record, keeping its name. Returns it as it was.
   fn remove_record(&mut self, ino: u64) -> Option<Record> {
-    let record = self.records.remove(&ino)?;
-    self.unhold(&record.node);
-    Some(record)
+    let record = self.record_of(ino);
+    let live = self.entries.get_mut(ino)?.live.take()?;
+    self.live -= 1;
+    self.unhold(live.node.content());
+    record
   }
 
   pub fn path(&self, ino: u64) -> Option<BytePath> {
-    self.records.get(&ino).map(|r| r.path.clone())
+    self.live_of(ino)?;
+    self.path_of(ino)
   }
 
   /// The stable inode number for a path, assigning one on first sight.
   fn number_for(&mut self, path: &BytePath) -> u64 {
-    if let Some(ino) = self.by_path.get(path.as_bytes()) {
-      return *ino;
-    }
-    let ino = self.next;
-    self.next += 1;
-    self.by_path.insert(path.as_bytes().to_vec(), ino);
-    ino
+    self.resolve_or_number(path.as_bytes())
   }
 
   /// The stable inode number for a path, assigning one on first sight.
@@ -282,12 +640,22 @@ impl InodeTable {
   /// keeps a dentry's inode across a `rename(2)` without ever asking, so a live
   /// number always outranks a number recorded in the journal. The journal's copy
   /// is what a restart falls back to, when there are no dentries left to disagree
-  /// with.
+  /// with. For the same reason a number the kernel holds under another name
+  /// keeps that name, and this path is numbered afresh.
   fn bind_if_absent(&mut self, path: &BytePath, ino: u64) {
-    if self.by_path.contains_key(path.as_bytes()) {
+    let bytes = path.as_bytes();
+    if ino == ROOT_INO || self.resolve(bytes).is_some() {
       return;
     }
-    self.by_path.insert(path.as_bytes().to_vec(), ino);
+    if self.entries.get(ino).is_some() {
+      if self.live_of(ino).is_some() {
+        return;
+      }
+      self.unindex(ino);
+    }
+    let (parent, name) = split_parent(bytes);
+    let parent = self.resolve_or_number(parent);
+    self.name(ino, parent, name);
     if ino >= self.next && ino < gfs_overlay::OVERLAY_INO_BASE {
       self.next = ino + 1;
     }
@@ -300,54 +668,46 @@ impl InodeTable {
   /// name is the one it learned under the old one. A table that did not follow
   /// would answer `readdir` for the destination out of the source's record, which
   /// is exactly what a moved directory listing empty looks like.
-  /// Returns the moved `(inode, new path)` pairs, so the caller can refresh the
-  /// node behind each one: the record still holds whatever the path *used* to be
-  /// backed by, and a moved directory whose record still says "base entry" makes
-  /// `opendir` page a base listing that no longer describes it.
+  /// Returns the moved live `(inode, new path)` pairs, so the caller can refresh
+  /// the node behind each one: the record still holds whatever the path *used* to
+  /// be backed by, and a moved directory whose record still says "base entry"
+  /// makes `opendir` page a base listing that no longer describes it.
   ///
-  /// Only a directory has names under it, so only a directory's rename walks
-  /// the table: a file's -- every lockfile Git commits into place, every
-  /// editor's save -- moves one name. The walk was once taken for both, and
-  /// with a million names numbered it cost more than the rename.
+  /// The move itself is one name: whatever is under it names it by number.
+  /// Only a directory has names under it, so only a directory's rename looks
+  /// for moved records: a file's -- every lockfile Git commits into place,
+  /// every editor's save -- moves one.
   pub fn rename_subtree(&mut self, from: &BytePath, to: &BytePath) -> Vec<(u64, BytePath)> {
-    let from_bytes = from.as_bytes();
-    let may_have_children = self
-      .by_path
-      .get(from_bytes)
-      .and_then(|ino| self.records.get(ino))
-      .is_none_or(|record| record.node.is_dir());
-    let moving: Vec<(Vec<u8>, u64)> = if may_have_children {
-      self
-        .by_path
-        .iter()
-        .filter(|(path, _)| {
-          path.as_slice() == from_bytes
-            || (path.len() > from_bytes.len()
-              && path[from_bytes.len()] == b'/'
-              && path.starts_with(from_bytes))
-        })
-        .map(|(path, ino)| (path.clone(), *ino))
-        .collect()
-    } else {
-      self
-        .by_path
-        .get(from_bytes)
-        .map(|ino| vec![(from_bytes.to_vec(), *ino)])
-        .unwrap_or_default()
+    let Some(moving) = self.resolve(from.as_bytes()) else {
+      return Vec::new();
     };
-    let mut moved = Vec::new();
-    for (path, ino) in moving {
-      let mut target = to.as_bytes().to_vec();
-      target.extend_from_slice(&path[from.as_bytes().len()..]);
-      self.by_path.remove(&path);
-      self.by_path.insert(target.clone(), ino);
-      let target = BytePath::new(target);
-      if let Some(record) = self.records.get_mut(&ino) {
-        record.path = target.clone();
-      }
-      moved.push((ino, target));
+    if moving == ROOT_INO {
+      return Vec::new();
     }
-    moved
+    let (to_parent, to_name) = split_parent(to.as_bytes());
+    let to_parent = self.resolve_or_number(to_parent);
+    if let Some(replaced) = self.child(to_parent, to_name) {
+      if replaced != moving {
+        self.unindex(replaced);
+      }
+    }
+    self.unindex(moving);
+    self.name(moving, to_parent, to_name);
+
+    let may_have_children = self.live_of(moving).is_none_or(|live| live.node.is_dir());
+    if !may_have_children {
+      return vec![(moving, to.clone())];
+    }
+    let under: Vec<u64> = self
+      .entries
+      .live()
+      .map(|(ino, _)| ino)
+      .filter(|ino| self.is_under(*ino, moving))
+      .collect();
+    under
+      .into_iter()
+      .filter_map(|ino| Some((ino, self.path_of(ino)?)))
+      .collect()
   }
 
   /// Replace what a live inode is backed by, keeping its number and its counts.
@@ -358,9 +718,13 @@ impl InodeTable {
   /// Restore the numbers a previous process handed out.
   ///
   /// Without this a restarted daemon would re-issue a low number that a surviving
-  /// journal row already claims, and two paths would share an inode.
+  /// journal row already claims, and two paths would share an inode. Parents
+  /// first, so a directory row's number is not taken by numbering it as an
+  /// ancestor of a row under it.
   pub fn seed(&mut self, entries: &[OverlayEntry]) {
-    for entry in entries {
+    let mut by_depth: Vec<&OverlayEntry> = entries.iter().collect();
+    by_depth.sort_by_key(|entry| entry.path.components().count());
+    for entry in by_depth {
       self.bind_if_absent(&entry.path, entry.ino);
     }
   }
@@ -372,24 +736,32 @@ impl InodeTable {
       self.bind_if_absent(&path, ino);
     }
     let ino = self.number_for(&path);
-    if let Some(record) = self.records.get_mut(&ino) {
-      record.lookups += 1;
-      self.set_node(ino, node);
-    } else {
-      self.hold(&node);
-      self.records.insert(
-        ino,
-        Record {
-          ino,
-          path,
-          node,
-          generation: 0,
+    let generation = match self.live_mut(ino) {
+      Some(live) => {
+        live.lookups += 1;
+        let generation = live.generation;
+        self.set_node(ino, node.clone());
+        generation
+      }
+      None => {
+        let stored = Stored::of(node.clone());
+        self.hold(stored.content());
+        self.entries.slot(ino).live = Some(Box::new(Live {
+          node: stored,
           lookups: 1,
+          generation: 0,
           opens: 0,
-        },
-      );
+        }));
+        self.live += 1;
+        0
+      }
+    };
+    Record {
+      ino,
+      path,
+      node,
+      generation: u64::from(generation),
     }
-    self.records[&ino].clone()
   }
 
   /// Record an entry returned by `readdirplus`, which counts as a lookup.
@@ -409,36 +781,26 @@ impl InodeTable {
     if ino == ROOT_INO {
       return None;
     }
-    let drop_it = match self.records.get_mut(&ino) {
-      Some(record) => {
-        record.lookups = record.lookups.saturating_sub(nlookup);
-        record.lookups == 0 && record.opens == 0
-      }
-      None => false,
-    };
-    if drop_it {
-      // Only the metadata. The path keeps its number in `by_path`, which is what
-      // makes the number stable across a forget/lookup cycle.
+    let live = self.live_mut(ino)?;
+    live.lookups = live.lookups.saturating_sub(nlookup);
+    if live.lookups == 0 && live.opens == 0 {
+      // Only the record. The name keeps its number, which is what makes the
+      // number stable across a forget/lookup cycle.
       return self.remove_record(ino);
     }
     None
   }
 
   pub fn open(&mut self, ino: u64) {
-    if let Some(record) = self.records.get_mut(&ino) {
-      record.opens += 1;
+    if let Some(live) = self.live_mut(ino) {
+      live.opens += 1;
     }
   }
 
   pub fn close(&mut self, ino: u64) -> Option<Record> {
-    let drop_it = match self.records.get_mut(&ino) {
-      Some(record) => {
-        record.opens = record.opens.saturating_sub(1);
-        record.lookups == 0 && record.opens == 0 && record.ino != ROOT_INO
-      }
-      None => false,
-    };
-    if drop_it {
+    let live = self.live_mut(ino)?;
+    live.opens = live.opens.saturating_sub(1);
+    if live.lookups == 0 && live.opens == 0 && ino != ROOT_INO {
       return self.remove_record(ino);
     }
     None
@@ -447,7 +809,7 @@ impl InodeTable {
   /// Re-point the table at another commit's root, and report what the kernel
   /// must be told to forget.
   ///
-  /// `by_path` is left completely alone. DESIGN.md section 8.2 promises a path
+  /// Names are left completely alone. DESIGN.md section 8.2 promises a path
   /// keeps its inode number for the life of the *mount*, and a re-pin does not
   /// end the mount — `gfs switch` is the same mount looking at a different
   /// commit, exactly as `git switch` is. Renumbering here would reintroduce the
@@ -457,7 +819,7 @@ impl InodeTable {
   /// kernel still holds a dentry for each one; dropping the record first would
   /// make the `getattr` it is entitled to send next answer `ESTALE` for a file
   /// that exists perfectly well on the new commit. Instead the caller
-  /// invalidates the returned paths, the kernel drops the dentries and sends
+  /// invalidates the returned names, the kernel drops the dentries and sends
   /// `forget`, and the records leave through the door they normally leave by.
   /// The next access is a fresh `lookup` resolved against the new commit.
   ///
@@ -465,46 +827,40 @@ impl InodeTable {
   /// inode 1 is never forgotten, so it would otherwise keep describing the tree
   /// the mount was created with.
   ///
-  /// The result is `(parent inode, name)` pairs rather than paths because that
-  /// is what `FUSE_NOTIFY_INVAL_ENTRY` takes, and resolving a parent path to its
-  /// number needs `by_path` — which lives here and nowhere else.
+  /// The result is `(parent inode, name)` pairs because that is what
+  /// `FUSE_NOTIFY_INVAL_ENTRY` takes, and it is exactly what a name is.
   pub fn repin(&mut self, root: TreeEntryInfo) -> Vec<StaleEntry> {
     self.set_node(ROOT_INO, Node::Base(root));
-    let paths: Vec<(u64, BytePath)> = self
-      .records
-      .values()
-      .filter(|record| record.ino != ROOT_INO)
-      .map(|record| (record.ino, record.path.clone()))
+    let held: Vec<u64> = self
+      .entries
+      .live()
+      .map(|(ino, _)| ino)
+      .filter(|ino| *ino != ROOT_INO)
       .collect();
-    // Every regular file the kernel may hold comes back as a new inode: the
-    // pin has changed what its bytes are, and under writeback caching the
-    // kernel would otherwise keep the old size. Directories keep theirs, so
-    // a shell's working directory survives the switch.
-    for (ino, _) in &paths {
-      if let Some(record) = self.records.get_mut(ino) {
-        if record.node.is_regular_file() {
-          record.generation += 1;
+    let mut stale = Vec::with_capacity(held.len());
+    for ino in held {
+      let Some(entry) = self.entries.get_mut(ino) else {
+        continue;
+      };
+      // Every regular file the kernel may hold comes back as a new inode: the
+      // pin has changed what its bytes are, and under writeback caching the
+      // kernel would otherwise keep the old size. Directories keep theirs, so
+      // a shell's working directory survives the switch.
+      if let Some(live) = entry.live.as_deref_mut() {
+        if live.node.is_regular_file() {
+          live.generation = live.generation.wrapping_add(1);
         }
       }
+      if entry.name.is_empty() {
+        continue;
+      }
+      stale.push(StaleEntry {
+        parent: entry.parent,
+        name: entry.name.to_vec(),
+        ino: Some(ino),
+      });
     }
-    paths
-      .into_iter()
-      .filter_map(|(ino, path)| {
-        let (parent, name) = split_parent(path.as_bytes());
-        if name.is_empty() {
-          return None;
-        }
-        // A child is only ever numbered by a lookup through its parent, so the
-        // parent is numbered too. `filter_map` rather than `expect` because a
-        // missing parent is a reason to invalidate less, never to abort a switch.
-        let parent_ino = *self.by_path.get(parent)?;
-        Some(StaleEntry {
-          parent: parent_ino,
-          name: name.to_vec(),
-          ino: Some(ino),
-        })
-      })
-      .collect()
+    stale
   }
 
   /// A name the daemon created, rewrote or removed behind the kernel: the
@@ -518,14 +874,14 @@ impl InodeTable {
     if name.is_empty() {
       return None;
     }
-    let parent = *self.by_path.get(parent)?;
-    let ino = self.by_path.get(path.as_bytes()).copied();
-    let ino = match ino.and_then(|ino| self.records.get_mut(&ino)) {
-      Some(record) => {
-        if record.node.is_regular_file() {
-          record.generation += 1;
+    let parent = self.resolve(parent)?;
+    let ino = self.child(parent, name);
+    let ino = match ino.and_then(|ino| Some((ino, self.live_mut(ino)?))) {
+      Some((ino, live)) => {
+        if live.node.is_regular_file() {
+          live.generation = live.generation.wrapping_add(1);
         }
-        Some(record.ino)
+        Some(ino)
       }
       None => None,
     };
@@ -539,12 +895,12 @@ impl InodeTable {
   /// Live records. Reported by `gfs inspect`, and the number that would grow
   /// without bound if `forget` were ignored.
   pub fn live(&self) -> usize {
-    self.records.len()
+    self.live
   }
 
-  /// Distinct paths that have ever been assigned a number.
+  /// Distinct numbers that have ever been handed out, the root's included.
   pub fn assigned(&self) -> usize {
-    self.by_path.len()
+    self.named
   }
 }
 

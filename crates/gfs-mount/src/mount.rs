@@ -803,6 +803,8 @@ impl Mount {
       odb_job: self.fs.git().view_stats(),
       live_inodes: self.fs.inode_counts().0,
       assigned_inodes: self.fs.inode_counts().1,
+      listing_dirs: self.fs.listing_counts().0,
+      listing_entries: self.fs.listing_counts().1,
       zero_message_open: self.fs.zero_message_open(),
       unopened_descriptors: self.fs.unopened_state().0,
       parked_git_files: self.fs.unopened_state().1,

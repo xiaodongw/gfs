@@ -1459,6 +1459,11 @@ impl Gfs {
     (table.live(), table.assigned())
   }
 
+  /// Directories and entries the current pin's listing cache holds.
+  pub fn listing_counts(&self) -> (usize, usize) {
+    self.pinned().listings.size()
+  }
+
   /// Open file and directory handles.
   ///
   /// `gfs refresh` reads this: PLAN.md M2.1 requires the old mount generation
@@ -1507,7 +1512,7 @@ impl Gfs {
   }
 
   fn record(&self, ino: u64) -> Option<Record> {
-    self.inodes.lock().expect("inode table").get(ino).cloned()
+    self.inodes.lock().expect("inode table").get(ino)
   }
 
   /// The number the inode table will report for a path, assigned now.
@@ -3301,7 +3306,7 @@ impl Filesystem for GfsFilesystem {
               let refreshed = {
                 let mut table = fs.inodes.lock().expect("inode table");
                 table.refresh(record.ino, Node::Git(meta));
-                table.get(record.ino).cloned()
+                table.get(record.ino)
               };
               match refreshed {
                 Some(record) => reply.attr(&fs.git_ttl(&record.path), &fs.attr(&record)),
@@ -4587,7 +4592,7 @@ impl Filesystem for GfsFilesystem {
             let refreshed = {
               let mut table = fs.inodes.lock().expect("inode table");
               table.refresh(record.ino, Node::Git(meta));
-              table.get(record.ino).cloned()
+              table.get(record.ino)
             };
             match refreshed {
               Some(record) => reply.attr(&fs.git_ttl(&record.path), &fs.attr(&record)),

@@ -221,6 +221,12 @@ pub struct MountReport {
   pub odb_job: crate::odb::OdbViewStats,
   pub live_inodes: usize,
   pub assigned_inodes: usize,
+  /// The base listing cache: directories and entries held (bounded by
+  /// `FsConfig::listing_cache_dirs` / `listing_cache_entries`).
+  #[serde(default)]
+  pub listing_dirs: usize,
+  #[serde(default)]
+  pub listing_entries: usize,
   /// Whether the kernel was told this mount has no `open` (zero-message
   /// open), and what the daemon holds in its place: cached descriptors,
   /// descriptors parked on replaced `.git` files, content files kept for
