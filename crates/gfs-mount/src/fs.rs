@@ -417,6 +417,9 @@ struct DirState {
   /// The directory's own path, used to build child paths.
   path: BytePath,
   children: Vec<Child>,
+  /// Parallel to `children`: stable readdir offset cookie for each child.
+  /// Computed once after fill_directory completes and cached here.
+  cookies: Vec<u64>,
   /// Whether `children` is the whole merged listing. Filled by the first
   /// `fill_directory` call; base children always precede overlay extras, so a
   /// child's offset never moves for the life of the handle.
@@ -425,9 +428,6 @@ struct DirState {
   /// pending. Deferred out of `opendir` so the `read_dir` walk runs on a
   /// blocking worker inside `fill_directory`, never on the event loop.
   git_pending: Option<Vec<u8>>,
-  /// Sorted list of (cookie, child_index) pairs for stable readdir offsets.
-  /// Computed once after fill_directory completes and cached here.
-  sorted_cookies: Option<Vec<(u64, usize)>>,
 }
 
 #[derive(Debug)]
@@ -1926,9 +1926,9 @@ impl Gfs {
     let mut state = DirState {
       path: record.path.clone(),
       children: Vec::new(),
+      cookies: Vec::new(),
       complete: false,
       git_pending: None,
-      sorted_cookies: None,
     };
     match &record.node {
       Node::Git(meta) => {
@@ -2021,16 +2021,11 @@ impl Gfs {
         });
       }
       state.complete = true;
-      // Compute and cache stable cookies for readdir offsets.
-      state.sorted_cookies = Some(
-        state
-          .children
-          .iter()
-          .enumerate()
-          .map(|(i, child)| (entry_cookie(&child.name()), i))
-          .collect::<Vec<_>>()
-      );
-      state.sorted_cookies.as_mut().unwrap().sort_by_key(|(c, _)| *c);
+      // Compute and sort by stable cookies for readdir offsets, handling collisions.
+      let children = std::mem::take(&mut state.children);
+      let (sorted_children, cookies) = compute_and_sort_cookies_and_children(children);
+      state.children = sorted_children;
+      state.cookies = cookies;
     }
     if !state.complete {
       let mut base_names = HashSet::new();
@@ -2057,16 +2052,11 @@ impl Gfs {
         state.children.push(Child::Overlay(Box::new(entry)));
       }
       state.complete = true;
-      // Compute and cache stable cookies for readdir offsets.
-      state.sorted_cookies = Some(
-        state
-          .children
-          .iter()
-          .enumerate()
-          .map(|(i, child)| (entry_cookie(&child.name()), i))
-          .collect::<Vec<_>>()
-      );
-      state.sorted_cookies.as_mut().unwrap().sort_by_key(|(c, _)| *c);
+      // Compute and sort by stable cookies for readdir offsets, handling collisions.
+      let children = std::mem::take(&mut state.children);
+      let (sorted_children, cookies) = compute_and_sort_cookies_and_children(children);
+      state.children = sorted_children;
+      state.cookies = cookies;
     }
     Ok(())
   }
@@ -4372,16 +4362,18 @@ impl Filesystem for GfsFilesystem {
           return reply.error(errno_of(&e));
         }
         // Find the first child whose cookie is greater than the current offset.
-        // Use cached sorted cookies computed by fill_directory.
-        let child_cookies = state
-          .sorted_cookies
-          .as_ref()
-          .expect("sorted_cookies must be set after fill_directory");
+        // Use partition_point for O(log n) lookup, then iterate sequentially.
+        let start_idx = state
+          .cookies
+          .partition_point(|c| c <= &cookie);
 
-        let Some((next_cookie, child_idx)) = child_cookies
+        let Some((child_idx, &next_cookie)) = state
+          .cookies
           .iter()
-          .find(|(c, _)| *c > cookie)
-          .cloned()
+          .enumerate()
+          .skip(start_idx)
+          .next()
+          .map(|(i, c)| (i, c))
         else {
           break;
         };
@@ -4481,16 +4473,18 @@ impl Filesystem for GfsFilesystem {
           return reply.error(errno_of(&e));
         }
         // Find the first child whose cookie is greater than the current offset.
-        // Use cached sorted cookies computed by fill_directory.
-        let child_cookies = state
-          .sorted_cookies
-          .as_ref()
-          .expect("sorted_cookies must be set after fill_directory");
+        // Use partition_point for O(log n) lookup, then iterate sequentially.
+        let start_idx = state
+          .cookies
+          .partition_point(|c| c <= &cookie);
 
-        let Some((next_cookie, child_idx)) = child_cookies
+        let Some((child_idx, &next_cookie)) = state
+          .cookies
           .iter()
-          .find(|(c, _)| *c > cookie)
-          .cloned()
+          .enumerate()
+          .skip(start_idx)
+          .next()
+          .map(|(i, c)| (i, c))
         else {
           break;
         };
@@ -5532,9 +5526,11 @@ fn read_all(file: &std::fs::File, size: u64) -> Result<Vec<u8>, GfsError> {
 ///
 /// Collisions are handled deterministically: the name is lexicographically
 /// ordered to ensure consistent ordering across multiple calls.
-fn entry_cookie(name: &[u8]) -> u64 {
-  // Use fnv-1a hash with a fixed seed to ensure stable cookies.
-  // The seed is arbitrary but fixed; any non-zero value works.
+/// Compute a stable hash base for a directory entry name.
+/// Returns a 63-bit value with low 8 bits cleared, never 0/1/2.
+/// Used for collision-resistant cookie generation: base | rank.
+fn entry_hash_base(name: &[u8]) -> u64 {
+  // FNV-1a hash with fixed seed for stability across restarts.
   const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
   const FNV_PRIME: u64 = 0x100000001b3;
   const SEED: u64 = 0x9e3779b9;
@@ -5545,19 +5541,60 @@ fn entry_cookie(name: &[u8]) -> u64 {
     hash ^= byte as u64;
   }
 
-  // Mask to 63 bits to keep it in i64 range, then add a minimum value that
-  // skips reserved offsets 0 (marker), 1 (.), 2 (..).
-  // The hash is spread uniformly across the 63-bit space; we add 3 to shift
-  // into the range [3, 2^63-1], ensuring no cookie is ever 0, 1, or 2.
-  let masked = hash & 0x7fff_ffff_ffff_ffff;
-  let cookie = masked.wrapping_add(3);
-  // In the rare case where masked is u64::MAX - 2..MAX (wraps to 0..2),
-  // we'd get back to reserved values. Adjust those cases.
-  if cookie < 3 {
-    cookie.wrapping_add(3)
-  } else {
-    cookie
+  // Mask to 63 bits, clear low 8 bits (reserved for rank), ensure >= 0x100
+  // to skip reserved offsets 0/1/2.
+  let base = (hash & 0x7fff_ffff_ffff_ff00) | 0x100;
+  base
+}
+
+/// Compute stable cookie from hash base and collision rank.
+/// Rank (0-255) is OR'd into the low 8 bits of base.
+/// A directory can have up to 256 entries with the same hash base before
+/// collisions become ambiguous; this is an extremely rare edge case.
+fn entry_cookie(base: u64, rank: u8) -> u64 {
+  (base & 0x7fff_ffff_ffff_ff00) | (rank as u64)
+}
+
+/// Compute stable cookies for a directory's children, handling hash collisions.
+/// Sorts children and returns parallel sorted cookies.
+/// Collisions (same hash base) are handled by assigning ranks 0-255 based
+/// on lexicographic name order within each collision group.
+/// Returns (reordered_children, cookies) both sorted by cookie.
+fn compute_and_sort_cookies_and_children(children: Vec<Child>) -> (Vec<Child>, Vec<u64>) {
+  // Collect (hash_base, name, original_child, index) for each child
+  let mut entries: Vec<(u64, Vec<u8>, Child, usize)> = children
+    .into_iter()
+    .enumerate()
+    .map(|(i, child)| (entry_hash_base(&child.name()), child.name(), child, i))
+    .collect();
+
+  // Sort by (hash_base, name) to group collisions together and get deterministic order
+  entries.sort_by(|a, b| {
+    if a.0 == b.0 {
+      a.1.cmp(&b.1)  // Within same hash base, sort by name
+    } else {
+      a.0.cmp(&b.0)
+    }
+  });
+
+  // Assign ranks and compute cookies in sorted order
+  let mut sorted_children = Vec::new();
+  let mut sorted_cookies = Vec::new();
+  let mut rank: u8 = 0;
+  let mut last_base: u64 = 0;
+
+  for (base, _name, child, _orig_idx) in entries {
+    if base != last_base {
+      rank = 0;
+      last_base = base;
+    }
+    let cookie = entry_cookie(base, rank);
+    sorted_children.push(child);
+    sorted_cookies.push(cookie);
+    rank = rank.saturating_add(1);
   }
+
+  (sorted_children, sorted_cookies)
 }
 
 #[cfg(test)]
