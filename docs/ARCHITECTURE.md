@@ -217,8 +217,12 @@ Which mode a mount gets is decided at `init`:
 | local mode otherwise | zero-message open |
 | server mode | `open`/`release`: the hydration budget refuses at `open` |
 
-`gfs-fuse --zero-message-open on|off` overrides it. Directories keep
-`opendir` either way (`--zero-message-opendir` is the experiment).
+`gfs-fuse --zero-message-open on|off` overrides it. Under zero-message open,
+directories have no `opendir` either (`--zero-message-opendir on|off`): each
+`readdir` page is answered from a listing rebuilt for it, so its offset is a
+per-name cookie (a hash of the name, listing sorted by it), not a position --
+an unlink between two pages cannot renumber what the reader has yet to see.
+Saves universe's 415 k `opendir` + `releasedir` per pathspec `git status`.
 
 Writes can take the other kernel-side lever (ADR 0016, `--writeback-cache`, off by default because a refused write is then reported at `close`): the writeback cache
 gathers `write(2)` calls into pages and sends them in large requests at

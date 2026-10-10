@@ -290,6 +290,10 @@ pub struct MountReport {
   /// inodes the kernel still holds.
   #[serde(default)]
   pub zero_message_open: bool,
+  /// Whether `opendir` was answered the same way, so listings are rebuilt
+  /// per `readdir` and resumed by cookie.
+  #[serde(default)]
+  pub zero_message_opendir: bool,
   #[serde(default)]
   pub unopened_descriptors: usize,
   #[serde(default)]

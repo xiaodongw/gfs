@@ -1,69 +1,87 @@
-# Stable readdir offsets for gfs
+# Stable readdir offsets, and zero-message opendir by default
 
 ## Summary
-Implement stable readdir offsets using per-name cookies instead of position-based indices, enabling zero-message opendir to become the default. Currently, without a handle, every readdir rebuilds the directory listing from the inode, and offsets shift when entries are added/removed between pages, causing the reader to skip or repeat unrelated entries. The fix: use a stable 63-bit hash of the name as a cookie (never 0, 1, or 2, reserved for start/`.`/`..`), list directories in cookie order, and resume at the first entry whose cookie is greater than the offset.
+Omnigent's poll (`git status --porcelain --untracked-files=all ':(exclude)…'`)
+cannot use git's untracked cache, so every poll walks all 416 445 directories
+of universe (plans/20261010-0030-large-repo-spike.md). Warm, the kernel already
+served the listings from its cache. The daemon still received one `opendir` and
+one `releasedir` per directory: 830 k round trips, 11 s per poll.
+`--zero-message-opendir` (answer `opendir` with `ENOSYS`) removes them. Kernel
+5.1+ still caches the listing of a directory opened that way: 6.6 s, no
+daemon request. It was off because without a handle every `readdir` page is
+answered from a listing rebuilt for it. Offsets were positions in that listing,
+so an unlink between two pages renumbered what the reader had yet to see.
+Measured with the old offsets forced on: a read-and-unlink loop over 5 000
+files left 2 442 behind (`rmdir`: Directory not empty), and unlinking 6
+entries per page skipped 108 survivors.
 
 ## Plan
-
-### Phase 1: Design and measurement baseline ✓
-- Read the current readdir implementation in `crates/gfs-mount/src/fs.rs` (~lines 4296–4400)
-- Understand `DirState`, `Child`, and `Listing` structures
-- Baseline: No explicit measurement yet; will measure after implementation
-
-### Phase 2: Implement stable hash-based cookies ✓
-- Added `entry_cookie(name: &[u8]) -> u64` helper function using fnv-1a hash
-  - Uses fixed seed (0x9e3779b9) for stability
-  - Masking to 63 bits and ensuring cookie is never 0, 1, or 2 (reserved for `.`, `..`)
-- Updated `DirState` to cache sorted cookies in `sorted_cookies: Option<Vec<(u64, usize)>>`
-- Modified `fill_directory` to compute and cache sorted cookies when listing is complete
-- Updated both `readdir` and `readdirplus` to:
-  - Use cookies as offsets instead of position-based indices
-  - Find the first entry whose cookie > offset
-  - Return cookie (not index+1) as next offset
-- Supports all directory kinds: merged base+overlay, `.git` passthrough, ODB projection
-
-### Phase 3: Test and validate ✓
-- Built entire workspace in release mode: no compilation errors
-- Ran gfs-mount test suite: 77 unit tests passed, 8 exit criteria tests passed
-- Added smoke test `stable_readdir_offsets_work_with_paged_reads` to zero_message tests
-  - Creates 50 entries, reads via read_dir (which paginates through kernel buffers)
-  - Verifies no duplicate entries despite multiple readdir pages
-  - All zero_message tests pass: 5/5 tests passed
-- Known flaky test still flakes: `a_deleted_base_directory_recreated_and_refilled_stays_consistent` (pre-existing issue)
-- No new failures introduced
-
-### Phase 4: Enable zero-message opendir by default ✓
-- Changed FsConfig default: `zero_message_opendir: true` (was false)
-- Updated doc to explain: enabled by default when zero-message open is on
-- Users can still disable with `--zero-message-opendir false` / `GFS_ZERO_MESSAGE_OPENDIR=false`
-
-### Phase 5: Performance measurement and verification
-- Built full workspace in release: compiles cleanly
-- All tests pass: 77 unit tests, 8 exit criteria, 5 zero_message tests
-- TODO: Measure on universe (local mode) if needed for final validation
-
-### Phase 6: Commits made ✓
-- `cc0b948`: Implement stable readdir offsets using per-name cookies
-- `54846f2`: Enable zero-message opendir by default
-- `402dd93`: Fix entry_cookie to avoid collisions with reserved offsets
+Done, as below.
+1. A `readdir` offset is a per-name cookie. Each listing is sorted by cookie,
+   and a page resumes at the first cookie past the caller's offset (binary
+   search), for every directory kind and for `readdir` and `readdirplus`,
+   with or without a handle.
+2. `ZeroMessageOpendir::On` is the default under zero-message open (local
+   mode without passthrough). `gfs-fuse --zero-message-opendir on|off` /
+   `GFS_ZERO_MESSAGE_OPENDIR` overrides it. `gfs inspect` reports
+   `zero_message_opendir`.
+3. Smoke test `tests/readdir.rs`: 2 000 sequential names read with raw 4 KiB
+   `getdents64` pages, unlinking everything each page returned. The directory
+   must end empty. It is in its own binary because its mount holds up to
+   `UNOPENED_DESCRIPTORS` of its own, which the descriptor bound in
+   `zero_message.rs` does not allow for.
 
 ## Decisions
-
-1. **Hash function choice: FNV-1a.** Simple, fast, and well-known. The hash ensures cookies are stable across calls since the seed (0x9e3779b9) is fixed. Collisions are unlikely with 63-bit hash for typical directory sizes (<100k entries).
-
-2. **Cookie reservation and computation.** Offsets 0/1/2 are reserved for start marker, `.`, and `..`. Real entries get cookies computed as `(fnv_hash & 0x7fff_ffff_ffff_ffff).wrapping_add(3)`, ensuring all cookies are >= 3. Rare wraparound cases (masked hash in range 0-2) are detected and adjusted again by adding 3.
-
-3. **Caching sorted cookies in DirState.** Rather than recomputing on every readdir, compute once after fill_directory completes. This trades a small amount of memory (Vec of (u64, usize) pairs) for CPU savings: every paged readdir reuse can now use a cached sort rather than recomputing.
-
-4. **Linear search instead of binary search.** After sorting, find the first entry whose cookie > offset with a simple linear search. Binary search could be added later if profiling shows it matters; for now, typical page buffers have ~30 entries, so linear search is acceptable.
-
-5. **Backward compatibility.** The kernel's readdir protocol treats offset as an opaque cookie; we maintain the same semantics: returning offset+1 as next offset in the old code becomes returning the entry's cookie in the new code. This is transparent to the caller.
+* **Cookie = 55-bit name hash, plus an 8-bit rank among names sharing it.**
+  The hash is FNV-1a with MurmurHash3's fmix64 finalizer, never below 0x100,
+  so 0/1/2 stay start/`.`/`..`. Like ext4's htree hashes, an offset names an
+  entry, not a position. Rejected: persisting offsets per name (state across
+  rebuilds and restarts for no gain), and returning a whole collision group
+  per page (fuser's reply cannot be measured in advance).
+* **The finalizer is load-bearing.** The first version used plain FNV with
+  the low 8 bits cleared for the rank. FNV's last step only touches the low
+  byte, so `f00080`..`f00089` shared one base and were told apart only by
+  rank. A reader that unlinked the low ranks it had seen renumbered the rest
+  below its offset: 78 of 5 000 left behind. With fmix64, a shared base is a
+  2^-55 event per pair (~1.4e-7 for a 100 k-entry directory). Only then can
+  the remaining weakness bite: an unlink of a lower-ranked colliding name
+  between two pages can skip its partner. Accepted and documented.
+* **Sorting per rebuilt listing is fine.** readdir went from 53.4 to 54.2 µs
+  on the cold universe walk (835 k calls). Most directories fit one page.
+* **`.git` and odb directories are now kernel-cached too.** A no-`opendir`
+  connection gives every directory `KEEP_CACHE | CACHE_DIR`, including the two
+  passthrough trees the daemon writes behind the kernel's back. Checked:
+  after `gfs switch -c`, `git for-each-ref refs/heads` through the mount lists
+  the new branch. After a switch to `origin/master~200` and back, the poll is
+  exact. The gfs-fuse fsmonitor/switch suites pass in this mode.
 
 ## Details
+Universe, local mode, clean mount at 11874c5c, the same machine back to back.
+"Before" is main at 0650b51 (handles); "after" is this change:
 
-- **All directory types supported:** merged directories (base+overlay), `.git` passthrough, object DB projections, and mixed child types.
-- **Bug found and fixed:** Initial cookie computation used `| 3` which allowed collisions. Changed to addition to ensure proper spacing.
-- **Smoke test added:** `stable_readdir_offsets_work_with_paged_reads` creates 50 entries, reads via read_dir (multiple kernel pages), verifies no duplicates.
-- **Enabling by default:** FsConfig now defaults `zero_message_opendir: true`. This is safe because offsets are now stable. Users can still opt out with command-line flag or env var.
-- **Performance impact:** Sorting is O(n log n) once per listing; linear search in readdir is O(m) per page where m ~ 30. No measurable difference expected on typical workloads.
-- **Correctness invariant:** The sorted_cookies cache is only populated after fill_directory completes. Both readdir and readdirplus paths check it exists before use (assert in debug build, graceful in release).
+| Omnigent poll | before | after |
+|---|---|---|
+| cold | 68.8 s (readdir 835 k @ 53.4 µs, lookup 576 k, opendir + releasedir 831 k) | 65.7 s (readdir 835 k @ 54.2 µs, lookup 576 k) |
+| warm1 | 14.6 s (getattr 417 k, opendir + releasedir 831 k) | 10.5 s (getattr 417 k) |
+| warm2 | 11.0 s (opendir + releasedir 831 k) | 6.6 s (no op type reached 1 000 requests) |
+| plain `git status` | 0.51 s | 0.50 s |
+| heap | 575 MiB | 579 MiB |
+
+Correctness, both builds: dirty tree (M/D/?? deep) exact, restored clean;
+`gfs switch` to ~200 and back (4.2-4.6 s), then the poll is exact. The next
+poll after a re-pin is cold again (59-71 s).
+
+Paged `getdents64` check (5 000 files, 4 KiB pages):
+
+| | unlink 3 seen + 3 unseen per page | unlink all seen (`rm -r`) | create 5 per page |
+|---|---|---|---|
+| positions, zero-message forced on | 108 survivors missing | 2 442 left | (timed out) |
+| plain FNV cookies | pass | 78 left | pass |
+| FNV-1a + fmix64 cookies | pass | pass, `rmdir` ok | pass |
+
+Tests: gfs-mount, gfs-overlay and gfs-fuse full suites pass, except
+`faults::a_deleted_base_directory_recreated_and_refilled_stays_consistent`
+(flaky, 4/4 on rerun) and
+`prefetch::reading_a_directory_through_fetches_the_rest_of_it` (fails 4/4 on
+0650b51 too; server-mode, untouched by this change). `tests/readdir.rs` fails
+with the plain FNV hash (32 of 2 000 never returned) and passes with this one.

@@ -81,8 +81,7 @@ struct Args {
   zero_message_open: ZeroMessageOpen,
 
   /// With zero-message open, answer `opendir` with `ENOSYS` too: no
-  /// `opendir`/`releasedir` per directory. On by default (with stable readdir
-  /// offsets). Use `--zero-message-opendir off` to disable if needed.
+  /// `opendir`/`releasedir` per directory. `on` (the default) or `off`.
   #[arg(long, env = "GFS_ZERO_MESSAGE_OPENDIR", value_parser = clap::value_parser!(gfs_mount::fs::ZeroMessageOpendir))]
   zero_message_opendir: Option<gfs_mount::fs::ZeroMessageOpendir>,
 

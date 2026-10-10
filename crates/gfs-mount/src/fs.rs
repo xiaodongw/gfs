@@ -230,10 +230,11 @@ pub struct FsConfig {
   /// it.
   pub zero_message_open: ZeroMessageOpen,
   /// Answer `opendir` with `ENOSYS` too, under zero-message open: no
-  /// `opendir`/`releasedir` per directory. On by default when zero-message open
-  /// is enabled, since stable readdir offsets (implemented via per-name cookies)
-  /// now keep offsets stable across rebuilds. Set to `Off` with
-  /// `--zero-message-opendir off` / `GFS_ZERO_MESSAGE_OPENDIR=off` to disable.
+  /// `opendir`/`releasedir` per directory, and every `readdir` rebuilds the
+  /// listing from the inode. On by default: a `readdir` offset is a per-name
+  /// cookie, so a listing rebuilt between two pages resumes where the reader
+  /// was. The kernel (5.1+) still caches the listing of a directory opened
+  /// this way. A warm pathspec `git status` on universe: 11.0 s -> 6.6 s.
   pub zero_message_opendir: ZeroMessageOpendir,
   /// Where the operation log is written ([`crate::oplog`]); `None` writes
   /// none. The host daemon passes [`crate::oplog::default_dir`].
@@ -1087,7 +1088,9 @@ impl Gfs {
     self.zero_message.load(Ordering::Relaxed)
   }
 
-  fn zero_message_dirs(&self) -> bool {
+  /// Whether `opendir` answers `ENOSYS` as well (see
+  /// [`FsConfig::zero_message_opendir`]).
+  pub fn zero_message_dirs(&self) -> bool {
     self.zero_message_dirs.load(Ordering::Relaxed)
   }
 
@@ -5550,25 +5553,33 @@ fn read_all(file: &std::fs::File, size: u64) -> Result<Vec<u8>, GfsError> {
 ///
 /// Collisions are handled deterministically: the name is lexicographically
 /// ordered to ensure consistent ordering across multiple calls.
-/// Compute a stable hash base for a directory entry name.
-/// Returns a 63-bit value with low 8 bits cleared, never 0/1/2.
-/// Used for collision-resistant cookie generation: base | rank.
+/// The high 55 bits of a directory entry's readdir cookie: a hash of the
+/// name, fixed across restarts, with the low 8 bits left for the rank among
+/// names that share it (see [`compute_and_sort_cookies_and_children`]).
+///
+/// The FNV pass alone is not enough: its last step xors the final byte into
+/// the low 8 bits, which this clears, so `f00080` .. `f00089` all shared one
+/// base and were told apart only by rank. Under zero-message opendir the
+/// listing is rebuilt per page, so a reader that unlinked the low ranks it
+/// had already seen renumbered the rest below its offset and never saw them
+/// (78 of 5 000 files left behind by a read-and-unlink loop). The finalizer
+/// (MurmurHash3's fmix64) spreads every byte over every bit, which makes a
+/// shared base a 2^-55 event per pair, and the renumbering with it.
 fn entry_hash_base(name: &[u8]) -> u64 {
-  // FNV-1a hash with fixed seed for stability across restarts.
   const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
   const FNV_PRIME: u64 = 0x100000001b3;
-  const SEED: u64 = 0x9e3779b9;
-
-  let mut hash = FNV_OFFSET_BASIS ^ SEED;
+  let mut hash = FNV_OFFSET_BASIS;
   for &byte in name {
+    hash ^= u64::from(byte);
     hash = hash.wrapping_mul(FNV_PRIME);
-    hash ^= byte as u64;
   }
-
-  // Mask to 63 bits, clear low 8 bits (reserved for rank), ensure >= 0x100
-  // to skip reserved offsets 0/1/2.
-  let base = (hash & 0x7fff_ffff_ffff_ff00) | 0x100;
-  base
+  hash ^= hash >> 33;
+  hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+  hash ^= hash >> 33;
+  hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+  hash ^= hash >> 33;
+  // Below 0x100 the rank could reach 0, 1 or 2: the start, `.` and `..`.
+  (hash & 0x7fff_ffff_ffff_ff00).max(0x100)
 }
 
 /// Compute stable cookie from hash base and collision rank.

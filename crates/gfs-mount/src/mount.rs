@@ -952,6 +952,7 @@ impl Mount {
       listing_dirs: self.fs.listing_counts().0,
       listing_entries: self.fs.listing_counts().1,
       zero_message_open: self.fs.zero_message_open(),
+      zero_message_opendir: self.fs.zero_message_dirs(),
       unopened_descriptors: self.fs.unopened_state().0,
       parked_git_files: self.fs.unopened_state().1,
       deferred_content: self.fs.unopened_state().2,
