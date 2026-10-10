@@ -628,14 +628,12 @@ const DEFERRED_CONTENT: usize = 4096;
 /// How often written rows are settled on a mount with no `release`.
 pub const SETTLE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Recorded absences past which the record is flushed: ~10 MB of names, 30
-/// times the 4 252 a warm `git status` on universe leaves.
-// Cap on recorded negative names per pin. When exceeded, all recorded names are
-// invalidated (flushed to the kernel with inval_entry). On universe (416k dirs),
-// git status -uall probes ~160k absent .gitignore files; capping at 131k causes
-// a flush mid-walk, returning TTL=0 to entries probed after the flush, making
-// them re-ask the next walk despite the 1-hour negative_ttl config. Set to 500k
-// to hold a full universe walk and avoid mid-walk flushes.
+/// Recorded absences past which the record is flushed. A walk that cannot use
+/// the untracked cache -- any `git status` with a pathspec, Omnigent's poll --
+/// probes `.gitignore` in every directory: ~160k absences on universe. Below
+/// that, each walk overflowed the record, the flush made the kernel re-ask
+/// every name, and the next walk overflowed again (158k lookups per warm
+/// walk, 30 s instead of 11-15 s). ~11 MB of names per mount at the cap.
 const NEGATIVE_NAMES_CAP: usize = 500_000;
 
 /// The merged view's negative dentries, by `(parent inode, name)`: what the
