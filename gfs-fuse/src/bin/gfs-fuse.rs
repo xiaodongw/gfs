@@ -81,9 +81,10 @@ struct Args {
   zero_message_open: ZeroMessageOpen,
 
   /// With zero-message open, answer `opendir` with `ENOSYS` too: no
-  /// `opendir`/`releasedir` per directory. Off by default.
-  #[arg(long, env = "GFS_ZERO_MESSAGE_OPENDIR")]
-  zero_message_opendir: bool,
+  /// `opendir`/`releasedir` per directory. On by default (with stable readdir
+  /// offsets). Use `--zero-message-opendir off` to disable if needed.
+  #[arg(long, env = "GFS_ZERO_MESSAGE_OPENDIR", value_parser = clap::value_parser!(gfs_mount::fs::ZeroMessageOpendir))]
+  zero_message_opendir: Option<gfs_mount::fs::ZeroMessageOpendir>,
 
   /// Remember every workspace mounted here in this file, so `gfs remount`
   /// can bring them back after a reboot. Unset remembers nothing; `gfs`
@@ -139,7 +140,7 @@ async fn main() -> Result<()> {
       walk_prefetch_threshold: args.walk_prefetch_threshold,
       read_prefetch_threshold: args.read_prefetch_threshold,
       zero_message_open: args.zero_message_open,
-      zero_message_opendir: args.zero_message_opendir,
+      zero_message_opendir: args.zero_message_opendir.unwrap_or_default(),
       oplog_dir: Some(args.oplog_dir.unwrap_or_else(gfs_mount::oplog::default_dir)),
       slow_request: std::time::Duration::from_millis(args.slow_request_ms),
       ..FsConfig::default()

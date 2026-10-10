@@ -232,9 +232,9 @@ pub struct FsConfig {
   /// Answer `opendir` with `ENOSYS` too, under zero-message open: no
   /// `opendir`/`releasedir` per directory. On by default when zero-message open
   /// is enabled, since stable readdir offsets (implemented via per-name cookies)
-  /// now keep offsets stable across rebuilds. Set to `false` with
-  /// `--zero-message-opendir false` / `GFS_ZERO_MESSAGE_OPENDIR=false` to disable.
-  pub zero_message_opendir: bool,
+  /// now keep offsets stable across rebuilds. Set to `Off` with
+  /// `--zero-message-opendir off` / `GFS_ZERO_MESSAGE_OPENDIR=off` to disable.
+  pub zero_message_opendir: ZeroMessageOpendir,
   /// Where the operation log is written ([`crate::oplog`]); `None` writes
   /// none. The host daemon passes [`crate::oplog::default_dir`].
   pub oplog_dir: Option<std::path::PathBuf>,
@@ -267,6 +267,28 @@ impl std::str::FromStr for ZeroMessageOpen {
       "on" | "true" => Ok(ZeroMessageOpen::On),
       "off" | "false" => Ok(ZeroMessageOpen::Off),
       other => Err(format!("unknown zero-message open {other:?} (auto, on, off)")),
+    }
+  }
+}
+
+/// Configuration for zero-message opendir: whether to answer `opendir` with
+/// `ENOSYS` when zero-message open is enabled. `On` by default now that stable
+/// readdir offsets are implemented.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ZeroMessageOpendir {
+  #[default]
+  On,
+  Off,
+}
+
+impl std::str::FromStr for ZeroMessageOpendir {
+  type Err = String;
+  fn from_str(s: &str) -> Result<Self, String> {
+    match s {
+      "on" | "true" => Ok(ZeroMessageOpendir::On),
+      "off" | "false" => Ok(ZeroMessageOpendir::Off),
+      other => Err(format!("unknown zero-message opendir {other:?} (on, off)")),
     }
   }
 }
@@ -324,7 +346,7 @@ impl Default for FsConfig {
       hydration_budget_bytes: 1 << 30,
       writeback_cache: false,
       zero_message_open: ZeroMessageOpen::Auto,
-      zero_message_opendir: true,
+      zero_message_opendir: ZeroMessageOpendir::On,
       oplog_dir: None,
       slow_request: crate::oplog::DEFAULT_SLOW,
     }
@@ -3159,16 +3181,18 @@ impl Filesystem for GfsFilesystem {
       ZeroMessageOpen::Auto => !passthrough && self.fs.client().serves_blobs_in_memory(),
     };
     self.fs.zero_message.store(zero, Ordering::Relaxed);
+    let zero_message_opendir_enabled =
+      zero && self.fs.config.zero_message_opendir == ZeroMessageOpendir::On;
     self
       .fs
       .zero_message_dirs
-      .store(zero && self.fs.config.zero_message_opendir, Ordering::Relaxed);
+      .store(zero_message_opendir_enabled, Ordering::Relaxed);
     // Content no row names may still be read by inode; the filesystem
     // removes it at `forget` instead.
     self.fs.overlay().defer_releases(zero);
     tracing::info!(
       zero_message_open = zero,
-      zero_message_opendir = zero && self.fs.config.zero_message_opendir,
+      zero_message_opendir = zero_message_opendir_enabled,
       passthrough,
       "file open mode"
     );
