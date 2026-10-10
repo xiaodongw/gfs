@@ -630,7 +630,13 @@ pub const SETTLE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Recorded absences past which the record is flushed: ~10 MB of names, 30
 /// times the 4 252 a warm `git status` on universe leaves.
-const NEGATIVE_NAMES_CAP: usize = 131_072;
+// Cap on recorded negative names per pin. When exceeded, all recorded names are
+// invalidated (flushed to the kernel with inval_entry). On universe (416k dirs),
+// git status -uall probes ~160k absent .gitignore files; capping at 131k causes
+// a flush mid-walk, returning TTL=0 to entries probed after the flush, making
+// them re-ask the next walk despite the 1-hour negative_ttl config. Set to 500k
+// to hold a full universe walk and avoid mid-walk flushes.
+const NEGATIVE_NAMES_CAP: usize = 500_000;
 
 /// The merged view's negative dentries, by `(parent inode, name)`: what the
 /// kernel may be caching as absent for `negative_ttl`. A negative dentry is
