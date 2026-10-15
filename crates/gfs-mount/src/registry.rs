@@ -173,7 +173,17 @@ pub fn recorded(workspace: &Path) -> Result<Option<MountState>, GfsError> {
   };
   match probe {
     Ok(_) => MountState::load(&state_dir).map(Some),
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    // `NotADirectory`: the path is no longer a gfs workspace at all -- a
+    // `git worktree add` over it leaves `.git` a file -- which is as gone as
+    // a missing record.
+    Err(e)
+      if matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+      ) =>
+    {
+      Ok(None)
+    }
     Err(e) => Err(GfsError::internal(format!(
       "reading {}: {e}",
       path.display()

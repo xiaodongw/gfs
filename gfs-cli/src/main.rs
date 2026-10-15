@@ -999,7 +999,7 @@ fn do_remount(cli: &Cli, named: &[PathBuf], timeout_seconds: u64) -> Result<()> 
         index.remove(workspace).map_err(gfs)?;
         return Ok((
           "forgotten",
-          "no mount.json: unmounted or removed".to_owned(),
+          "no mount.json: unmounted, removed, or no longer a gfs workspace".to_owned(),
         ));
       };
       // A record from before the options were kept: what `gfs mount` would
