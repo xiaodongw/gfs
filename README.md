@@ -30,7 +30,7 @@ The system has three entry points:
   `search` (and `rg`, an `rg`-flag-compatible spelling), `find` (a
   `find`-compatible subset answered from the index, no tree walk), `diff`,
   `show`, `blame`. Workspace lifecycle: `clone`, `mount`, `switch`, `refresh`,
-  `unmount`, `status`, `daemon`, `lease`, `install-shim`. Writing back:
+  `unmount`, `remove`, `status`, `daemon`, `lease`, `install-shim`. Writing back:
   `commit` (to the gateway's fork of the upstream), `push` (upstream, with
   your credential), and `export` (a bundle with a `git apply`-compatible
   patch).

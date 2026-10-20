@@ -2,7 +2,7 @@
 //!
 //! Two families of command, and the split matters:
 //!
-//! * **Workspace commands** — `mount`, `unmount`, `inspect`, `health`,
+//! * **Workspace commands** — `mount`, `unmount`, `remove`, `inspect`, `health`,
 //!   `refresh` — act on a *mounted workspace*, over the control socket beside it.
 //!   They are what an orchestrator and an agent use.
 //! * **`daemon`** — the `gfs-fuse` host process itself, which serves every mount
@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use gfs_cli::search_output;
-use gfs_cli::workspace::{call, call_host, locate};
+use gfs_cli::workspace::{call, call_host, control_socket_of, locate};
 use gfs_mount::control::{Request, Response};
 use gfs_proto::v1;
 
@@ -228,6 +228,14 @@ enum Command {
     #[arg(long)]
     state_dir: Option<PathBuf>,
   },
+
+  /// Unmount a workspace if it is mounted, then delete its directory.
+  ///
+  /// Takes the path directly, so it runs from anywhere. Refuses a directory
+  /// that is not a gfs workspace -- one with neither a live mount nor a
+  /// `.git/gfs/mount.json` -- because what follows is a recursive delete.
+  /// Unpublished changes in the overlay go with it.
+  Remove { workspace: PathBuf },
 
   /// Mount again every workspace this machine had mounted, after a reboot or a
   /// stopped host.
@@ -1056,6 +1064,61 @@ fn do_remount(cli: &Cli, named: &[PathBuf], timeout_seconds: u64) -> Result<()> 
   Ok(())
 }
 
+/// `gfs remove`: unmount if mounted, then delete the workspace directory.
+fn do_remove(workspace: &std::path::Path) -> Result<()> {
+  use std::os::unix::fs::MetadataExt;
+
+  use gfs_mount::registry::{self, Registry};
+
+  let gfs = |e: gfs_types::error::GfsError| anyhow::anyhow!("{}: {}", e.code.as_str(), e.message);
+  // Absolute, not canonical: the host and the registry key a workspace by the
+  // path it was mounted at, and that is how a symlinked path names it too.
+  let workspace = std::path::absolute(workspace)
+    .with_context(|| format!("{} cannot be made absolute", workspace.display()))?;
+  let state_dir = gfs_mount::state::state_dir_for_workspace(&workspace);
+
+  if gfs_mount::control::is_live(&control_socket_of(&state_dir)) {
+    match call(&state_dir, &Request::Unmount)? {
+      Response::Unmounted => println!("unmounted {}", workspace.display()),
+      other => bail!("unexpected daemon response: {other:?}"),
+    }
+  } else if registry::recorded(&workspace).map_err(gfs)?.is_none() {
+    // `recorded` also detaches a mount whose host was killed, so a stale
+    // FUSE mount is not what is deleted through below.
+    bail!(
+      "{} is not a gfs workspace (no live mount and no .git/gfs/mount.json); not deleting it",
+      workspace.display()
+    );
+  }
+
+  // The last guard before a recursive delete: if anything is still mounted
+  // here, deleting would go through it -- into the overlay, or worse.
+  let parent = workspace
+    .parent()
+    .with_context(|| format!("{} has no parent directory", workspace.display()))?;
+  let dev = |p: &std::path::Path| {
+    std::fs::metadata(p)
+      .map(|m| m.dev())
+      .with_context(|| format!("reading {}", p.display()))
+  };
+  if dev(&workspace)? != dev(parent)? {
+    bail!(
+      "{} is still a mount point after the unmount; not deleting it",
+      workspace.display()
+    );
+  }
+
+  // The host forgets a workspace it unmounts; one that was not mounted is
+  // forgotten here, so `gfs remount` does not report it as gone.
+  Registry::new(registry::default_path())
+    .remove(&workspace)
+    .map_err(gfs)?;
+  std::fs::remove_dir_all(&workspace)
+    .with_context(|| format!("deleting {}", workspace.display()))?;
+  println!("removed {}", workspace.display());
+  Ok(())
+}
+
 /// `gfs mount --overlay-quota`'s default for a server mount.
 const SERVER_OVERLAY_QUOTA: u64 = 1024 * 1024 * 1024;
 /// And for local mode; see the flag's help for why it is larger.
@@ -1619,6 +1682,10 @@ async fn main() -> Result<()> {
         Response::Unmounted => println!("unmounted {}", workspace.display()),
         other => bail!("unexpected daemon response: {other:?}"),
       }
+    }
+
+    Command::Remove { workspace } => {
+      tokio::task::block_in_place(|| do_remove(workspace))?;
     }
 
     Command::Daemon { command } => {
