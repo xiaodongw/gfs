@@ -1191,11 +1191,16 @@ fn print_report(report: &gfs_mount::control::MountReport) {
     "metadata   {} server requests, {} directory pages, {} listing hits",
     report.stats.metadata_requests, report.stats.directory_pages, report.stats.listing_hits
   );
-  // What the daemon keeps per name: every name the kernel ever looked up is
-  // numbered for the life of the mount, and the live ones carry a record.
+  // What the daemon keeps per name: a number for every name in use (swept
+  // once unused for two sweeps), and a record for each the kernel holds.
   println!(
-    "inodes     {} live, {} numbered; listings of {} directories ({} entries) cached",
-    report.live_inodes, report.assigned_inodes, report.listing_dirs, report.listing_entries
+    "inodes     {} live, {} numbered, ~{} MiB; {} negative names; listings of {} directories ({} entries) cached",
+    report.live_inodes,
+    report.assigned_inodes,
+    report.inode_table_bytes >> 20,
+    report.negative_names,
+    report.listing_dirs,
+    report.listing_entries
   );
   // Host-wide. Live heap far below resident anonymous memory is the
   // allocator's overhead, not the daemon's data.

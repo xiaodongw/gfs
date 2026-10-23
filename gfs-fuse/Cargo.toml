@@ -76,6 +76,11 @@ tracing-subscriber = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 
+# The daemon's allocator, for Rust and -- unprefixed -- libgit2's `malloc`
+# too: glibc kept 2.4 GB resident after every mount was gone
+# (plans/20261023-2124-daemon-memory.md).
+tikv-jemallocator = { version = "0.7.0", features = ["unprefixed_malloc_on_supported_platforms"] }
+
 [dev-dependencies]
 # `compat` and `export` drive the `gfs-git-shim` binary through
 # `CARGO_BIN_EXE_gfs-git-shim`, which only resolves inside the crate that

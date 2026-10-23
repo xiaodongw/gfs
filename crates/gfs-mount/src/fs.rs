@@ -389,6 +389,9 @@ pub struct FsStats {
   /// their last writer closed (a checkout back to the pinned commit).
   #[serde(default)]
   pub base_references: u64,
+  /// Inode names swept because nothing had used them for two sweeps.
+  #[serde(default)]
+  pub names_swept: u64,
   pub errors: u64,
 }
 
@@ -654,6 +657,16 @@ const PARKED_GIT_BYTES: u64 = 512 << 20;
 const DEFERRED_CONTENT: usize = 4096;
 /// How often written rows are settled on a mount with no `release`.
 pub const SETTLE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often the inode table's unused names are swept. A name goes on the
+/// second sweep that finds it unused, so five to ten minutes after its last
+/// lookup: a workspace polled more often than that keeps every number, and
+/// one left alone gives its names back. See `inode.rs`.
+pub const NAME_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Names dropped per hold of the inode table: ~10 ms, so requests waiting on
+/// the table get in between batches rather than after the whole sweep.
+const NAME_SWEEP_BATCH: usize = 16_384;
 
 /// Recorded absences past which the record is flushed. A walk that cannot use
 /// the untracked cache -- any `git status` with a pathspec, Omnigent's poll --
@@ -1322,6 +1335,51 @@ impl Gfs {
     self.reap_released();
   }
 
+  /// Sweep the inode table's unused names every [`NAME_SWEEP_INTERVAL`]
+  /// while the filesystem lives.
+  pub async fn run_name_sweep(fs: std::sync::Weak<Gfs>) {
+    let mut ticks = tokio::time::interval(NAME_SWEEP_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticks.tick().await;
+    loop {
+      ticks.tick().await;
+      let Some(fs) = fs.upgrade() else {
+        return;
+      };
+      if let Err(e) = tokio::task::spawn_blocking(move || fs.sweep_names()).await {
+        tracing::warn!("the name sweep failed: {e}");
+      }
+    }
+  }
+
+  /// One name sweep: plan under the inode table's lock, then drop in
+  /// batches of [`NAME_SWEEP_BATCH`], letting requests in between. Returns
+  /// the names dropped.
+  pub fn sweep_names(&self) -> usize {
+    let started = std::time::Instant::now();
+    let plan = self.inodes.lock().expect("inode table").plan_sweep();
+    if plan.is_empty() {
+      return 0;
+    }
+    let mut dropped = 0;
+    for batch in plan.chunks(NAME_SWEEP_BATCH) {
+      dropped += self.inodes.lock().expect("inode table").drop_idle(batch);
+    }
+    let (pages, named) = {
+      let mut table = self.inodes.lock().expect("inode table");
+      (table.compact(), table.assigned())
+    };
+    self.bump(|s| s.names_swept += dropped as u64);
+    tracing::info!(
+      dropped,
+      pages,
+      named,
+      ms = started.elapsed().as_millis() as u64,
+      "swept unused inode names"
+    );
+    dropped
+  }
+
   /// The daemon created, rewrote or removed `path` under the mount without
   /// going through the kernel. Returns the entry to invalidate -- whether the
   /// kernel holds the name as present or as absent -- with a held regular
@@ -1520,10 +1578,20 @@ impl Gfs {
     &self.git
   }
 
-  /// Live inodes and distinct paths ever numbered. Reported by `gfs inspect`.
+  /// Live inodes and named numbers. Reported by `gfs inspect`.
   pub fn inode_counts(&self) -> (usize, usize) {
     let table = self.inodes.lock().expect("inode table");
     (table.live(), table.assigned())
+  }
+
+  /// The inode table's heap, estimated (see [`InodeTable::heap_bytes`]).
+  pub fn inode_table_bytes(&self) -> usize {
+    self.inodes.lock().expect("inode table").heap_bytes()
+  }
+
+  /// Absent names recorded for the kernel's negative dentries.
+  pub fn negative_names(&self) -> usize {
+    self.negatives.lock().expect("negative names").names.len()
   }
 
   /// Directories and entries the current pin's listing cache holds.

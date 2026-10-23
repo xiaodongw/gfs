@@ -180,6 +180,13 @@ elif [ -n "${vendor_root:-}" ] && [ -f "$vendor_root/libgit2/COPYING" ]; then
 else
   bad "libgit2 COPYING is not available to ship"
 fi
+# jemalloc is the daemon's allocator, vendored and statically linked like
+# libgit2; its BSD-2-Clause notice ships with the binary the same way.
+if [ -f "licenses/jemalloc-COPYING" ]; then
+  ok "licenses/jemalloc-COPYING is staged for redistribution"
+else
+  bad "jemalloc COPYING must ship with any binary distribution of gfs-fuse"
+fi
 
 echo
 if [ "$fail" -ne 0 ]; then

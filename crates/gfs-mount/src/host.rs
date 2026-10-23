@@ -229,6 +229,20 @@ impl MountHost {
         resident as f64,
       );
     }
+    let locals: Vec<_> = self
+      .locals
+      .lock()
+      .expect("local clones")
+      .values()
+      .filter_map(std::sync::Weak::upgrade)
+      .collect();
+    for local in locals {
+      let (blobs, trees) = local.memory();
+      let clone = local.clone_path().display().to_string();
+      let labels = [("clone", clone.as_str())];
+      out.gauge("gfs_clone_blob_memory_bytes", "Inflated blobs kept per clone.", &labels, blobs as f64);
+      out.gauge("gfs_clone_tree_cache_bytes", "Decoded trees kept per clone.", &labels, trees as f64);
+    }
     if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
       out.gauge("gfs_threads", "Threads in the host process.", &none, tasks.count() as f64);
     }

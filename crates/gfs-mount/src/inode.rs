@@ -1,27 +1,43 @@
 //! The inode table.
 //!
-//! DESIGN.md section 8.2 states the contract: base inodes are stable for the life
-//! of the mount and derived from the mount identity plus entry identity, and are
-//! deliberately *not* stable across mounts, so build tooling that caches state
+//! DESIGN.md section 8.2 states the contract: base inodes are stable while in
+//! use within the mount (see the sweep, below), and are deliberately *not*
+//! stable across mounts, so build tooling that caches state
 //! keyed on `(device, inode)` between jobs misses rather than producing a stale
 //! hit.
 //!
 //! # Names, with different lifetimes from records, and that is the point
 //!
-//! * Every number ever handed out keeps a **name**: its parent's number and
-//!   its own last path component. Names are **never** pruned, and an index
-//!   from `(parent, name)` to the number is what makes a number stable: a path
-//!   that is looked up, forgotten, and looked up again gets the same number
-//!   both times.
+//! * Every number handed out has a **name**: its parent's number and its own
+//!   last path component. An index from `(parent, name)` to the number is what
+//!   makes a number stable: a path that is looked up, forgotten, and looked up
+//!   again gets the same number both times.
 //! * A **record** -- the metadata behind a live inode and the kernel's counts
-//!   -- hangs off the name and **is** dropped when the kernel's lookup count
+//!   -- hangs off the name and is dropped when the kernel's lookup count
 //!   reaches zero and no descriptor is open.
 //!
-//! Keeping only one of the two would force a choice between the properties.
-//! Pruning names would let a re-looked-up path acquire a different inode number
-//! mid-job, which is exactly the stale-hit hazard the design calls out. Keeping
-//! every record would make a full tree walk retain every entry's metadata for
-//! the life of the mount, and a monorepo has millions of them.
+//! Keeping every record would make a full tree walk retain every entry's
+//! metadata for the life of the mount, and a monorepo has millions of them.
+//! Keeping every name costs less but still grows without bound: ~73 bytes per
+//! path any tool ever listed, in any commit the mount was switched to (3.9 M
+//! names across two universe mounts on 2026-10-23, against 584 k held).
+//!
+//! # Which names are swept, and what that costs
+//!
+//! A sweep ([`InodeTable::plan_sweep`], then [`InodeTable::drop_idle`]) drops
+//! a name the kernel does not hold and that no held inode descends from (a
+//! held inode's path is spelled through its parents), once nothing has looked
+//! anything up through it for two sweeps in a row: two, so that the
+//! forget/lookup churn of the kernel's reclaim mid-walk, and a `readdir`
+//! followed by the `stat` of what it listed, keep their numbers. A name with
+//! an overlay number gets the same number back regardless: the journal row
+//! carries it and [`InodeTable::insert_lookup`] binds it again.
+//!
+//! What a swept base path gives up is its number: looked up again, it gets a
+//! fresh one. Numbers are never reused, so this can only make a tool that
+//! compares `(device, inode)` see "changed" where nothing did -- never a stale
+//! hit, which is the hazard DESIGN.md section 8.2 is about. Git in a workspace
+//! compares no inode numbers (`core.checkStat=minimal`); Bazel re-digests.
 //!
 //! # Why a name is a component and not a path
 //!
@@ -32,9 +48,9 @@
 //! 1.08 GB of the daemon's 2.0 GB of anonymous memory: 139 bytes per name for
 //! the path map, 459 per live record. A component, a parent number and a
 //! compact record cost a fraction of that (see the plan for the measured
-//! figures). A path is rebuilt by walking the parents, which are never pruned
-//! and are a handful of levels deep; that costs what cloning the stored path
-//! used to.
+//! figures). A path is rebuilt by walking the parents, which a sweep never
+//! drops from under a held inode and which are a handful of levels deep; that
+//! costs what cloning the stored path used to.
 //!
 //! It also makes a directory rename move one name: everything under it follows
 //! its parent number, as it does in the kernel's dentry tree.
@@ -50,7 +66,7 @@
 //! namespace tag, and `lookup` does not have to ask which world a path belongs
 //! to before it can answer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 
 use gfs_types::{BytePath, EntryKind, HashAlgorithm, ObjectId, TreeEntryInfo};
@@ -290,7 +306,8 @@ const DENSE_LIMIT: u64 = 1 << 32;
 
 /// Entries by number: pages of 4 096 for the dense range, a map beyond it.
 /// Pages rather than one `Vec` so the table never copies a million entries to
-/// grow, and a gap in the numbering costs a page pointer, not a page.
+/// grow, and a gap in the numbering -- or a page a sweep emptied -- costs a
+/// page pointer, not a page.
 #[derive(Debug, Default)]
 struct Entries {
   pages: Vec<Option<Box<[Entry]>>>,
@@ -333,8 +350,7 @@ impl Entries {
     }
   }
 
-  /// Every number with a live record.
-  fn live(&self) -> impl Iterator<Item = (u64, &Entry)> + '_ {
+  fn all(&self) -> impl Iterator<Item = (u64, &Entry)> + '_ {
     let dense = self.pages.iter().enumerate().flat_map(|(index, page)| {
       page.iter().flat_map(move |page| {
         page
@@ -343,9 +359,38 @@ impl Entries {
           .map(move |(slot, entry)| (((index << PAGE_BITS) + slot) as u64, entry))
       })
     });
-    dense
-      .chain(self.sparse.iter().map(|(ino, entry)| (*ino, entry)))
-      .filter(|(_, entry)| entry.live.is_some())
+    dense.chain(self.sparse.iter().map(|(ino, entry)| (*ino, entry)))
+  }
+
+  /// Every number with a live record.
+  fn live(&self) -> impl Iterator<Item = (u64, &Entry)> + '_ {
+    self.all().filter(|(_, entry)| entry.live.is_some())
+  }
+
+  /// Every named number, the root's included.
+  fn named(&self) -> impl Iterator<Item = (u64, &Entry)> + '_ {
+    self
+      .all()
+      .filter(|(ino, entry)| entry.parent != 0 || *ino == ROOT_INO)
+  }
+
+  /// Free every page with nothing named in it. Returns how many.
+  fn free_empty_pages(&mut self) -> usize {
+    let mut freed = 0;
+    for (index, page) in self.pages.iter_mut().enumerate() {
+      // The root's page is never empty, but say so rather than rely on it.
+      if index == 0 {
+        continue;
+      }
+      if page
+        .as_ref()
+        .is_some_and(|p| p.iter().all(|e| e.parent == 0 && e.live.is_none()))
+      {
+        *page = None;
+        freed += 1;
+      }
+    }
+    freed
   }
 }
 
@@ -360,11 +405,69 @@ pub struct InodeTable {
   next: u64,
   named: usize,
   live: usize,
+  /// Bytes of the names' components, for [`InodeTable::heap_bytes`].
+  name_bytes: usize,
   /// Live records per overlay content id they read from. A content file a
   /// live record names must not be removed while the kernel can still read
   /// it by inode (zero-message open: no descriptor of the daemon's own keeps
   /// it alive), so the filesystem asks here before removing one.
   content_holders: HashMap<u64, u32>,
+  /// Named numbers unused at the last sweep plan and not walked through
+  /// since. The next plan drops what is still here.
+  idle: Numbers,
+}
+
+/// Names past the held ones below which a sweep is not worth its pause:
+/// ~5 MB of names, and a sweep holds the table for a pass over every page.
+const SWEEP_FLOOR: usize = 65_536;
+
+/// A set of numbers: a bit per dense number, a hash set beyond.
+#[derive(Debug, Default)]
+struct Numbers {
+  dense: Vec<u64>,
+  sparse: HashSet<u64>,
+}
+
+impl Numbers {
+  /// Whether `ino` was newly inserted.
+  fn insert(&mut self, ino: u64) -> bool {
+    if ino >= DENSE_LIMIT {
+      return self.sparse.insert(ino);
+    }
+    let word = (ino / 64) as usize;
+    if self.dense.len() <= word {
+      self.dense.resize(word + 1, 0);
+    }
+    let bit = 1u64 << (ino % 64);
+    let fresh = self.dense[word] & bit == 0;
+    self.dense[word] |= bit;
+    fresh
+  }
+
+  fn remove(&mut self, ino: u64) {
+    if ino >= DENSE_LIMIT {
+      self.sparse.remove(&ino);
+    } else if let Some(word) = self.dense.get_mut((ino / 64) as usize) {
+      *word &= !(1u64 << (ino % 64));
+    }
+  }
+
+  fn contains(&self, ino: u64) -> bool {
+    if ino >= DENSE_LIMIT {
+      return self.sparse.contains(&ino);
+    }
+    self
+      .dense
+      .get((ino / 64) as usize)
+      .is_some_and(|word| word & (1u64 << (ino % 64)) != 0)
+  }
+
+  fn remove_all(&mut self, other: &Numbers) {
+    for (word, theirs) in self.dense.iter_mut().zip(&other.dense) {
+      *word &= !theirs;
+    }
+    self.sparse.retain(|ino| !other.sparse.contains(ino));
+  }
 }
 
 /// A kernel-cached name the daemon changed from behind the kernel: the dentry
@@ -403,7 +506,9 @@ impl InodeTable {
       next: ROOT_INO + 1,
       named: 1,
       live: 1,
+      name_bytes: 0,
       content_holders: HashMap::new(),
+      idle: Numbers::default(),
     };
     *table.entries.slot(ROOT_INO) = Entry {
       parent: 0,
@@ -459,6 +564,7 @@ impl InodeTable {
       self.named += 1;
     }
     slot.parent = parent;
+    self.name_bytes = self.name_bytes - slot.name.len() + name.len();
     slot.name = name.into();
     let hash = Self::key_hash(&self.hasher, parent, name);
     let (entries, hasher) = (&self.entries, &self.hasher);
@@ -478,11 +584,15 @@ impl InodeTable {
   }
 
   /// The number a path has, numbering it and any ancestor that has none yet.
+  /// Every name on the way is in use: a sweep does not drop it next time.
   fn resolve_or_number(&mut self, path: &[u8]) -> u64 {
     let mut ino = ROOT_INO;
     for component in path.split(|b| *b == b'/').filter(|c| !c.is_empty()) {
       ino = match self.child(ino, component) {
-        Some(child) => child,
+        Some(child) => {
+          self.idle.remove(child);
+          child
+        }
         None => {
           let fresh = self.next;
           self.next += 1;
@@ -622,6 +732,112 @@ impl InodeTable {
   /// The stable inode number for a path, assigning one on first sight.
   fn number_for(&mut self, path: &BytePath) -> u64 {
     self.resolve_or_number(path.as_bytes())
+  }
+
+  /// What the next sweep drops: the names nothing needs (see the module
+  /// docs) -- not held, nothing held under them, and idle since the previous
+  /// plan. Everything else unheld becomes idle. Empty below [`SWEEP_FLOOR`]
+  /// unheld names.
+  ///
+  /// A plan rather than the sweep itself, so the caller can drop the names in
+  /// batches and let requests in between: on universe, planning is ~35 ms and
+  /// dropping 1.45 M names ~350 ms. A name used after the plan is no longer
+  /// idle, and [`InodeTable::drop_idle`] skips it.
+  pub fn plan_sweep(&mut self) -> Vec<u64> {
+    if self.named.saturating_sub(self.live) < SWEEP_FLOOR {
+      return Vec::new();
+    }
+    let kept = self.held_and_above();
+    let mut doomed = Vec::new();
+    let mut ageing = Vec::new();
+    for (ino, _) in self.entries.named() {
+      if ino == ROOT_INO || kept.contains(ino) {
+        continue;
+      }
+      if self.idle.contains(ino) {
+        doomed.push(ino);
+      } else {
+        ageing.push(ino);
+      }
+    }
+    // A kept name is in use however it got there.
+    self.idle.remove_all(&kept);
+    for ino in ageing {
+      self.idle.insert(ino);
+    }
+    doomed
+  }
+
+  /// Drop the planned names that are still idle and unheld. Returns how many.
+  ///
+  /// Idle is enough: a name only gains a held descendant through a lookup,
+  /// and a lookup walks every name above it, which makes each one in use.
+  pub fn drop_idle(&mut self, planned: &[u64]) -> usize {
+    let mut dropped = 0;
+    for ino in planned {
+      if self.idle.contains(*ino) && self.live_of(*ino).is_none() {
+        self.unname(*ino);
+        dropped += 1;
+      }
+    }
+    dropped
+  }
+
+  /// Give back what dropped names left behind: emptied pages, and the index's
+  /// spare room once it is mostly empty. Returns the pages freed.
+  ///
+  /// Shrinking the index rehashes every name left (~500 ns each, the entry
+  /// read for its key being a cache miss), so it waits until few are left --
+  /// an idle mount -- rather than pausing a busy one for every sweep.
+  pub fn compact(&mut self) -> usize {
+    let pages = self.entries.free_empty_pages();
+    if self.index.len() * 8 < self.index.capacity() {
+      let (entries, hasher) = (&self.entries, &self.hasher);
+      self.index.shrink_to_fit(|i| {
+        let e = entries.get(*i).expect("an indexed number is named");
+        Self::key_hash(hasher, e.parent, &e.name)
+      });
+    }
+    if self.entries.sparse.len() * 8 < self.entries.sparse.capacity() {
+      self.entries.sparse.shrink_to_fit();
+    }
+    pages
+  }
+
+  /// Every held number and every number above one: the names a sweep keeps.
+  fn held_and_above(&self) -> Numbers {
+    let mut kept = Numbers::default();
+    for (ino, _) in self.entries.live() {
+      let mut at = ino;
+      // Up to the first number already kept: its ancestors are, too.
+      for _ in 0..=MAX_DEPTH {
+        if !kept.insert(at) || at == ROOT_INO {
+          break;
+        }
+        match self.entries.get(at) {
+          Some(entry) => at = entry.parent,
+          None => break,
+        }
+      }
+    }
+    kept
+  }
+
+  /// Forget `ino`'s name. Its number is not handed out again.
+  fn unname(&mut self, ino: u64) {
+    self.unindex(ino);
+    self.idle.remove(ino);
+    if let Some(entry) = self.entries.get(ino) {
+      self.name_bytes -= entry.name.len();
+    }
+    if ino < DENSE_LIMIT {
+      if let Some(entry) = self.entries.get_mut(ino) {
+        *entry = Entry::default();
+      }
+    } else {
+      self.entries.sparse.remove(&ino);
+    }
+    self.named -= 1;
   }
 
   /// The stable inode number for a path, assigning one on first sight.
@@ -810,10 +1026,10 @@ impl InodeTable {
   /// must be told to forget.
   ///
   /// Names are left completely alone. DESIGN.md section 8.2 promises a path
-  /// keeps its inode number for the life of the *mount*, and a re-pin does not
+  /// in use keeps its inode number within the *mount*, and a re-pin does not
   /// end the mount — `gfs switch` is the same mount looking at a different
-  /// commit, exactly as `git switch` is. Renumbering here would reintroduce the
-  /// stale-`(device, inode)`-hit hazard that section is about.
+  /// commit, exactly as `git switch` is. Renumbering every path here would
+  /// make every tool that compares `(device, inode)` see each file replaced.
   ///
   /// Records are also left alone, and that is deliberate rather than lazy. The
   /// kernel still holds a dentry for each one; dropping the record first would
@@ -898,7 +1114,22 @@ impl InodeTable {
     self.live
   }
 
-  /// Distinct numbers that have ever been handed out, the root's included.
+  /// The heap the table holds, near enough: what its structures have room
+  /// for, without the allocator's own overhead or an overlay entry's heap.
+  pub fn heap_bytes(&self) -> usize {
+    use std::mem::size_of;
+    let pages = self.entries.pages.iter().flatten().count();
+    pages * PAGE * size_of::<Entry>()
+      + self.entries.pages.capacity() * size_of::<Option<Box<[Entry]>>>()
+      + self.entries.sparse.capacity() * (size_of::<(u64, Entry)>() + 1)
+      + self.index.capacity() * (size_of::<u64>() + 1)
+      + self.name_bytes
+      + self.live * size_of::<Live>()
+      + self.idle.dense.capacity() * size_of::<u64>()
+      + self.idle.sparse.capacity() * (size_of::<u64>() + 1)
+  }
+
+  /// Numbers with a name, the root's included: handed out and not swept.
   pub fn assigned(&self) -> usize {
     self.named
   }

@@ -680,6 +680,7 @@ impl Mount {
     // A mount whose kernel sends no `release` settles written rows on a
     // timer instead; the sweep ends with the filesystem.
     tokio::spawn(Gfs::run_settle_sweep(Arc::downgrade(&fs)));
+    tokio::spawn(Gfs::run_name_sweep(Arc::downgrade(&fs)));
     let prewarm_client = Arc::clone(&resolved.pin.client);
     let mountpoint = publisher.mountpoint().to_path_buf();
     let session = crate::session::spawn_mount(
@@ -868,10 +869,12 @@ impl Mount {
     let report = self.inspect();
     let workspace = self.config.workspace.display().to_string();
     let labels = [("workspace", workspace.as_str())];
-    let gauges: [(&'static str, &str, f64); 11] = [
+    let gauges: [(&'static str, &str, f64); 13] = [
       ("gfs_generation", "The published mount generation.", report.generation as f64),
       ("gfs_inodes_live", "Inodes the kernel holds, with a record each.", report.live_inodes as f64),
-      ("gfs_inodes_numbered", "Names ever numbered, kept for the life of the mount.", report.assigned_inodes as f64),
+      ("gfs_inodes_numbered", "Names numbered and not swept: held, above a held inode, or used in the last sweeps.", report.assigned_inodes as f64),
+      ("gfs_inode_table_bytes", "The inode table's heap, estimated.", report.inode_table_bytes as f64),
+      ("gfs_negative_names", "Absent names recorded for the kernel's negative dentries.", report.negative_names as f64),
       ("gfs_listing_cache_dirs", "Directories in the base listing cache.", report.listing_dirs as f64),
       ("gfs_listing_cache_entries", "Entries in the base listing cache.", report.listing_entries as f64),
       ("gfs_unopened_descriptors", "Descriptors cached for zero-message open.", report.unopened_descriptors as f64),
@@ -909,6 +912,12 @@ impl Mount {
   /// The operation log's host-wide counters, through this mount's switch.
   pub fn oplog_status(&self) -> Option<crate::oplog::OpLogStatus> {
     self.fs.trace.oplog().map(|oplog| oplog.status())
+  }
+
+  /// Sweep the inode table's unused names now rather than on the timer.
+  /// Returns the names dropped.
+  pub fn sweep_names(&self) -> usize {
+    self.fs.sweep_names()
   }
 
   pub fn inspect(&self) -> MountReport {
@@ -949,6 +958,8 @@ impl Mount {
       resident_anonymous: crate::heap::resident_anonymous(),
       live_inodes: self.fs.inode_counts().0,
       assigned_inodes: self.fs.inode_counts().1,
+      inode_table_bytes: self.fs.inode_table_bytes(),
+      negative_names: self.fs.negative_names(),
       listing_dirs: self.fs.listing_counts().0,
       listing_entries: self.fs.listing_counts().1,
       zero_message_open: self.fs.zero_message_open(),

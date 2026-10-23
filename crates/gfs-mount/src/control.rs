@@ -278,6 +278,12 @@ pub struct MountReport {
   pub resident_anonymous: Option<u64>,
   pub live_inodes: usize,
   pub assigned_inodes: usize,
+  /// The inode table's heap, estimated from what its structures have room for.
+  #[serde(default)]
+  pub inode_table_bytes: usize,
+  /// Absent names recorded for the kernel's negative dentries.
+  #[serde(default)]
+  pub negative_names: usize,
   /// The base listing cache: directories and entries held (bounded by
   /// `FsConfig::listing_cache_dirs` / `listing_cache_entries`).
   #[serde(default)]

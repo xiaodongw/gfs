@@ -109,9 +109,26 @@ struct Args {
   slow_request_ms: u64,
 }
 
-/// Counted, so `gfs inspect` can tell live heap from allocator overhead.
+/// jemalloc, counted, so `gfs inspect` can tell live heap from allocator
+/// overhead.
+///
+/// Not glibc's: with every mount of a four-mount universe host unmounted and
+/// the live heap back to nothing, glibc still held 2.4 GB resident in its
+/// per-thread arenas, and capping the arenas did not change that. jemalloc,
+/// tuned below, held 0.14 GB; cold walks were also ~1.9x faster.
 #[global_allocator]
-static ALLOCATOR: gfs_mount::heap::Counting = gfs_mount::heap::Counting;
+static ALLOCATOR: gfs_mount::heap::Counting<tikv_jemallocator::Jemalloc> =
+  gfs_mount::heap::Counting(tikv_jemallocator::Jemalloc);
+
+/// jemalloc's compiled-in options; `MALLOC_CONF` in the environment still
+/// overrides them. A background thread returns freed pages on a timer rather
+/// than on the next allocation, which an idle daemon never makes; a zero
+/// muzzy decay returns them with `MADV_DONTNEED`, so `RssAnon` falls when
+/// memory is freed instead of when the kernel next runs short (`MADV_FREE`):
+/// untuned, the same host still held 1.97 GB.
+#[allow(unsafe_code)]
+#[export_name = "malloc_conf"]
+pub static MALLOC_CONF: &[u8; 60] = b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0\0";
 
 #[tokio::main]
 async fn main() -> Result<()> {

@@ -192,6 +192,13 @@ impl std::fmt::Debug for LocalRepository {
 }
 
 impl LocalRepository {
+  /// Bytes this clone keeps in memory for every workspace over it: inflated
+  /// blobs, then decoded trees.
+  pub fn memory(&self) -> (u64, u64) {
+    let blobs = self.blobs.lock().expect("blob memory").bytes;
+    (blobs, self.repo.blocking().tree_cache_stats().bytes as u64)
+  }
+
   /// Open a clone. Blocking: libgit2 opens its handles here. Built indexes
   /// are kept under `cache_dir`, beside the per-repository state the blob
   /// cache and the odb projection keep there.

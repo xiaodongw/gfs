@@ -638,8 +638,10 @@ deadlines.
 | `mmap` | `MAP_PRIVATE` and read-only `MAP_SHARED` supported; writable `MAP_SHARED` depends on the FUSE writeback cache and is a measured decision, not an assumption |
 | xattrs, device nodes | Return a documented unsupported error in the MVP |
 
-Base inodes are stable for the life of the mount and derived from the mount identity
-plus entry identity. Overlay inodes are allocated persistently. Kernel attribute and
+Base inodes are stable while the kernel holds them, and for five to ten minutes after
+the last lookup of their path; a path nothing has used for longer may come back with a
+fresh number, never a reused one, so the memory for every path ever listed is not kept
+for the life of the mount. Overlay inodes are allocated persistently. Kernel attribute and
 entry TTLs are long because the base commit is immutable; overlay mutations issue
 the necessary invalidations.
 
@@ -703,7 +705,7 @@ clock. `one_tick` is the timestamp resolution reported by the mount. An explicit
 overlay timestamp request is clamped to at least `snapshot_time + one_tick`, and
 `ctime` still advances on the logical clock; exact restoration of an older mtime is
 a documented MVP incompatibility. Base inode numbers are stable within one mount
-generation but not across mounts; tooling that caches build state keyed on
+while in use (see section 8.2) but not across mounts; tooling that caches build state keyed on
 `(device, inode)` between jobs will therefore miss rather than produce a stale hit,
 which is the safe direction. Both properties are stated in the compatibility
 boundary because a workload that requires the opposite needs a different design.
