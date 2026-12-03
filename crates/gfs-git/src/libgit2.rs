@@ -1178,7 +1178,10 @@ impl GitRepository for Libgit2Repository {
     for delta in diff.deltas() {
       for file in [delta.old_file(), delta.new_file()] {
         if let Some(path) = file.path_bytes() {
-          if out.last().is_none_or(|last: &BytePath| last.as_bytes() != path) {
+          if out
+            .last()
+            .is_none_or(|last: &BytePath| last.as_bytes() != path)
+          {
             out.push(BytePath::new(path.to_vec()));
           }
         }
@@ -1709,6 +1712,11 @@ impl GitRepository for Libgit2Repository {
       let odb = repo
         .odb()
         .map_err(|e| GfsError::internal(format!("opening the object database: {e}")))?;
+      // What `packed-refs` already says about peeling, so the header read
+      // below runs only for the refs it cannot answer for. On universe that
+      // read was ~30 k random object headers in a 37 GB pack: 8 s of a
+      // cold-cache mount, for refs that were all commits.
+      let packed = packed_peels(repo.commondir());
       let refs = repo
         .references()
         .map_err(|e| GfsError::new(ErrorCode::Internal, e.message().to_owned()))?;
@@ -1751,7 +1759,16 @@ impl GitRepository for Libgit2Repository {
         // Optimize by checking the object type cheaply before the expensive
         // find_tag: only tag objects need peeling, commits always peel to
         // themselves (peeled is None).
-        let peeled = if let Ok((_, kind)) = odb.read_header(target) {
+        let known = packed
+          .as_ref()
+          .and_then(|packed| packed.get(name.as_bytes()))
+          .filter(|(packed_target, _)| *packed_target == target);
+        let peeled = if let Some((_, peeled)) = known {
+          match peeled {
+            Some(peeled) if *peeled != target => Some(self.to_oid(*peeled)?),
+            _ => None,
+          }
+        } else if let Ok((_, kind)) = odb.read_header(target) {
           if kind == git2::ObjectType::Tag {
             match repo.find_tag(target) {
               Ok(tag) => match tag.peel() {
@@ -2176,6 +2193,53 @@ impl GitRepository for Libgit2Repository {
     };
     Ok(found)
   }
+}
+
+/// Every packed ref's target and peeled object, from a `packed-refs` whose
+/// header promises `fully-peeled`: then a ref with no `^` line after it is
+/// known not to be an annotated tag, and nothing needs to be read to say so.
+/// `None` when there is no file, it makes no such promise, or a line does not
+/// parse -- the caller reads object headers instead, which is always correct.
+type PackedPeels = std::collections::HashMap<Vec<u8>, (git2::Oid, Option<git2::Oid>)>;
+
+fn packed_peels(common_dir: &std::path::Path) -> Option<PackedPeels> {
+  let bytes = std::fs::read(common_dir.join("packed-refs")).ok()?;
+  let mut lines = bytes.split(|b| *b == b'\n');
+  let header = lines.next()?;
+  let traits = header.strip_prefix(b"# pack-refs with:")?;
+  if !traits.split(|b| *b == b' ').any(|t| t == b"fully-peeled") {
+    return None;
+  }
+  let oid = |hex: &[u8]| {
+    std::str::from_utf8(hex)
+      .ok()
+      .and_then(|h| git2::Oid::from_str(h).ok())
+  };
+  let mut out = PackedPeels::new();
+  let mut last: Option<Vec<u8>> = None;
+  for line in lines {
+    if line.is_empty() || line.starts_with(b"#") {
+      continue;
+    }
+    if let Some(peeled) = line.strip_prefix(b"^") {
+      let peeled = oid(peeled)?;
+      if let Some(entry) = last.as_ref().and_then(|name| out.get_mut(name)) {
+        entry.1 = Some(peeled);
+      }
+      continue;
+    }
+    let space = line.iter().position(|b| *b == b' ')?;
+    let (target, name) = (&line[..space], &line[space + 1..]);
+    // The prefetch namespace is skipped by the caller; not keeping it here
+    // saves three quarters of the map on universe.
+    if name.starts_with(b"refs/prefetch/") {
+      last = None;
+      continue;
+    }
+    out.insert(name.to_vec(), (oid(target)?, None));
+    last = Some(name.to_vec());
+  }
+  Some(out)
 }
 
 /// One blob's size from its object header, without inflating the blob.

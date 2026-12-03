@@ -592,9 +592,11 @@ impl Mount {
       Some(pin) => pin.commit.clone(),
       None => config.revision_selector.clone(),
     };
+    let step = std::time::Instant::now();
     let mut resolved = resolve_pin(&config, local.as_ref(), &selector, 1)
       .await
       .map_err(unwind)?;
+    let resolve_ms = step.elapsed().as_millis();
     if let Some(pin) = &config.pin {
       resolved.facts.ref_name = pin.ref_name.clone();
       resolved.pin.ref_name = pin.ref_name.clone();
@@ -635,7 +637,9 @@ impl Mount {
     // The binding check inside `Overlay::open` does real work: a daemon
     // restarted against a moved branch cannot silently adopt the previous
     // pin's edits.
+    let step = std::time::Instant::now();
     let overlay = open_overlay(&config, &git, &resolved).map_err(unwind)?;
+    let overlay_ms = step.elapsed().as_millis();
     // The real `.git` (ADR 0009): seeded on local disk before the mount
     // shadows it, `objects/info/alternates` pointing at the projection with a
     // relative path. The index the gateway built is fetched once; a failure
@@ -643,6 +647,7 @@ impl Mount {
     // deleted, which is wrong -- so it fails the mount instead. Adopted local
     // commits keep their own index (and refs) instead: the gateway's index
     // describes the pin, and their `HEAD` is past it.
+    let step = std::time::Instant::now();
     let index = if local_commits.is_some() {
       None
     } else {
@@ -655,6 +660,8 @@ impl Mount {
           .map_err(unwind)?,
       )
     };
+    let index_ms = step.elapsed().as_millis();
+    let step = std::time::Instant::now();
     crate::gitdir::seed_git_dir(&crate::gitdir::SeedSpec {
       git_dir: git.root(),
       facts: &resolved.facts,
@@ -664,6 +671,7 @@ impl Mount {
       instance_id: overlay.instance_id(),
       track_upstream: true,
     })?;
+    let seed_ms = step.elapsed().as_millis();
     let fs = Gfs::new(
       Arc::clone(&resolved.pin.client),
       Arc::clone(&cache),
@@ -692,7 +700,15 @@ impl Mount {
     publisher.publish()?;
 
     let connection = fuse_connection_of(publisher.mountpoint());
-    tracing::info!(mountpoint = %publisher.mountpoint().display(), connection = ?connection, "mounted");
+    tracing::info!(
+      mountpoint = %publisher.mountpoint().display(),
+      connection = ?connection,
+      resolve_ms,
+      overlay_ms,
+      index_ms,
+      seed_ms,
+      "mounted"
+    );
 
     let mount = Arc::new(Mount {
       cache,

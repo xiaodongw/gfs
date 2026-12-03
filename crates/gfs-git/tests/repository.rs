@@ -114,6 +114,52 @@ fn resolves_branches_lightweight_tags_annotated_tags_and_oids() {
 }
 
 #[test]
+fn annotated_tags_peel_the_same_whether_their_refs_are_loose_or_packed() {
+  // `visible_ref_targets` trusts a fully-peeled `packed-refs` instead of reading
+  // every ref's object header; the answer must not depend on which it used.
+  let copy = tempfile::tempdir().unwrap();
+  let repo_dir = copy.path().join("basic.git");
+  gfs_test::git(
+    copy.path(),
+    &[
+      "clone",
+      "--bare",
+      "--quiet",
+      gfs_test::bare("basic").to_str().unwrap(),
+      repo_dir.to_str().unwrap(),
+    ],
+  )
+  .unwrap();
+  let targets = |dir: &std::path::Path| {
+    Libgit2Repository::open(dir, 2, TREE_CACHE_BYTES)
+      .unwrap()
+      .visible_ref_targets()
+      .unwrap()
+  };
+  // The fixture as stock Git left it, which `targets` must agree with.
+  let loose_or_cloned = targets(&gfs_test::bare("basic"));
+  gfs_test::git(&repo_dir, &["pack-refs", "--all"]).unwrap();
+  let packed = std::fs::read_to_string(repo_dir.join("packed-refs")).unwrap();
+  assert!(packed.starts_with("# pack-refs with:") && packed.contains("fully-peeled"));
+  assert_eq!(targets(&repo_dir), loose_or_cloned);
+
+  let main = gfs_test::git(&repo_dir, &["rev-parse", "main"]).unwrap();
+  let annotated = loose_or_cloned
+    .iter()
+    .find(|r| r.name == "refs/tags/v2.0")
+    .expect("the annotated tag is listed");
+  assert_eq!(
+    annotated.peeled.as_ref().map(|p| p.to_hex()),
+    Some(main.trim().to_owned())
+  );
+  let lightweight = loose_or_cloned
+    .iter()
+    .find(|r| r.name == "refs/tags/v1.0")
+    .expect("the lightweight tag is listed");
+  assert_eq!(lightweight.peeled, None);
+}
+
+#[test]
 fn an_abbreviation_resolves_and_an_ambiguous_one_is_reported_not_guessed() {
   let repo = open("basic");
   let full = head(&repo).to_hex();
