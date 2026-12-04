@@ -23,6 +23,7 @@ pub mod attributes;
 pub mod format;
 pub mod index;
 pub mod libgit2;
+pub mod pack;
 
 /// LFS pointer handling, shared through `gfs_types` (the mount daemon and the
 /// filter shim parse and render the same pointers), plus the injection seam

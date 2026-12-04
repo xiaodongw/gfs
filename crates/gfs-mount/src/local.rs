@@ -178,6 +178,9 @@ pub struct LocalRepository {
   repository_id: RepositoryId,
   objects: PathBuf,
   repo: AsyncRepository,
+  /// Blob reads, from any number of threads at once; libgit2 (`repo`)
+  /// answers whatever this cannot.
+  reader: Arc<gfs_git::pack::ObjectStore>,
   blobs: Mutex<BlobMemory>,
   index_cache: IndexCache,
 }
@@ -213,6 +216,12 @@ impl LocalRepository {
       .with_git_size_lookup();
     let objects = repo.objects_directory()?;
     let repository_id = repository_id_for(&clone);
+    let reader = gfs_git::pack::ObjectStore::open(&objects).map_err(|e| {
+      GfsError::internal(format!(
+        "opening the object store at {}: {e}",
+        objects.display()
+      ))
+    })?;
 
     let index_cache = IndexCache {
       dir: cache_dir.join(repository_id.as_str()).join("indices"),
@@ -223,6 +232,7 @@ impl LocalRepository {
       repository_id,
       objects,
       repo: AsyncRepository::new(Arc::new(repo), limits::DEFAULT_REPO_HANDLES),
+      reader,
       blobs: Mutex::new(BlobMemory::new(BLOB_MEMORY_BYTES)),
       index_cache,
     }))
@@ -425,13 +435,42 @@ impl LocalRepository {
     if let Some(bytes) = self.blobs.lock().expect("blob memory").get(&key) {
       return Ok(bytes);
     }
-    let bytes = Arc::new(self.repo.read_blob(oid.clone()).await?);
+    let bytes = Arc::new(self.read_blob_uncached(oid).await?);
     self
       .blobs
       .lock()
       .expect("blob memory")
       .insert(key, Arc::clone(&bytes));
     Ok(bytes)
+  }
+
+  /// A blob inflated from the pack: by the lock-free reader on a blocking
+  /// worker, or by libgit2 when the reader does not have it or cannot read
+  /// it (an object it does not find, a format it does not parse). Both are
+  /// verified; neither serves bytes that do not hash to `oid`.
+  async fn read_blob_uncached(&self, oid: &ObjectId) -> Result<Vec<u8>, GfsError> {
+    if let Ok(raw) = <[u8; 20]>::try_from(oid.as_bytes()) {
+      let reader = Arc::clone(&self.reader);
+      match tokio::task::spawn_blocking(move || reader.read_blob(&raw)).await {
+        Ok(Ok(Some(bytes))) => return Ok(bytes),
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => tracing::debug!(oid = %oid.to_hex(), "the pack reader failed, using libgit2: {e}"),
+        Err(e) => tracing::debug!("the pack reader task failed: {e}"),
+      }
+    }
+    self.repo.read_blob(oid.clone()).await
+  }
+
+  /// [`LocalRepository::read_blob_uncached`] for a thread that may block.
+  fn read_blob_blocking(&self, oid: &ObjectId) -> Result<Vec<u8>, GfsError> {
+    if let Ok(raw) = <[u8; 20]>::try_from(oid.as_bytes()) {
+      match self.reader.read_blob(&raw) {
+        Ok(Some(bytes)) => return Ok(bytes),
+        Ok(None) => {}
+        Err(e) => tracing::debug!(oid = %oid.to_hex(), "the pack reader failed, using libgit2: {e}"),
+      }
+    }
+    self.repo.blocking().read_blob(oid)
   }
 }
 
@@ -889,7 +928,6 @@ fn scan(
     .clamp(1, limits::DEFAULT_REPO_HANDLES);
   let chunk = files.len().div_ceil(threads).max(1);
   let ignore = IgnoreRules::default();
-  let blocking = repo.repo.blocking();
 
   // Contiguous slices of one sorted list, so concatenating the outcomes in
   // slice order is already in path order.
@@ -912,7 +950,7 @@ fn scan(
             let Some(oid) = by_path.get(local.path.as_slice()) else {
               return Ok(None);
             };
-            match blocking.read_blob(oid) {
+            match repo.read_blob_blocking(oid) {
               Ok(bytes) => Ok(Some(bytes)),
               // Missing from the pack: a gap, not a miss.
               Err(e) if e.code == ErrorCode::NotFound => Ok(None),
