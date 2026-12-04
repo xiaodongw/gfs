@@ -125,10 +125,14 @@ static ALLOCATOR: gfs_mount::heap::Counting<tikv_jemallocator::Jemalloc> =
 /// than on the next allocation, which an idle daemon never makes; a zero
 /// muzzy decay returns them with `MADV_DONTNEED`, so `RssAnon` falls when
 /// memory is freed instead of when the kernel next runs short (`MADV_FREE`):
-/// untuned, the same host still held 1.97 GB.
+/// untuned, the same host still held 1.97 GB. One second, not five, of
+/// dirty decay: a walk ends inside a burst of inflates (16 prefetch workers
+/// on deltified multi-MB files), and right after a cold `grep -r` of
+/// universe the daemon held 0.91-0.97 GB at five seconds, 0.80 GB at one, in
+/// the same time.
 #[allow(unsafe_code)]
 #[export_name = "malloc_conf"]
-pub static MALLOC_CONF: &[u8; 60] = b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0\0";
+pub static MALLOC_CONF: &[u8; 60] = b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0\0";
 
 #[tokio::main]
 async fn main() -> Result<()> {
