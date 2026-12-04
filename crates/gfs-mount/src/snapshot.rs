@@ -620,8 +620,15 @@ fn cache_tree_node(
 // The cache on disk
 // ---------------------------------------------------------------------------
 
-/// Snapshots kept per clone, most recently used first: as many as indexes.
-const SNAPSHOT_CACHE_ENTRIES: usize = 8;
+/// Snapshots kept per clone, most recently used first.
+///
+/// More than indexes: a snapshot is half an index's size, and it is all a
+/// remount of a workspace with local commits reads -- that mount keeps its
+/// own index. A host restart remounts every workspace in the same order, so
+/// a cap below the number of workspaces is an LRU that never hits: twelve
+/// universe worktrees against the old cap of 8 rebuilt all twelve snapshots
+/// and their indexes on each restart (64 s). 32 is ~5 GB at universe's size.
+const SNAPSHOT_CACHE_ENTRIES: usize = 32;
 
 /// Snapshots on disk, one per commit, beside the index cache. Written whole
 /// and renamed into place, so concurrent mounts and restarted daemons share
