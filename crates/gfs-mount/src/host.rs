@@ -104,6 +104,25 @@ struct MountEntry {
   control: tokio::task::JoinHandle<()>,
 }
 
+/// Whether to let root into a mount the caller did not open to every UID.
+///
+/// The host's decision, not the caller's (see [`crate::session`]): on whenever
+/// `/etc/fuse.conf` permits it, because otherwise `sudo` cannot resolve a path
+/// through the workspace and fails with a bare `EACCES`.
+fn allow_root(allow_other: bool) -> bool {
+  if allow_other {
+    return false;
+  }
+  let allowed = crate::session::host_allows_other_users();
+  if !allowed {
+    tracing::warn!(
+      "user_allow_other is not set in /etc/fuse.conf, so root cannot read this \
+       workspace: `sudo` on a path inside it fails with EACCES"
+    );
+  }
+  allowed
+}
+
 #[derive(Debug)]
 pub struct MountHost {
   config: HostConfig,
@@ -356,6 +375,7 @@ impl MountHost {
           .fuse_threads
           .unwrap_or_else(|| MountConfig::default().threads),
         allow_other: request.allow_other,
+        allow_root: allow_root(request.allow_other),
         // Only with `allow_other`, which `fuser` enforces anyway.
         auto_unmount: request.allow_other,
       },

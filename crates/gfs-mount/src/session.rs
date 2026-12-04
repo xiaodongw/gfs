@@ -19,6 +19,17 @@
 //! deployment prerequisite rather than something to enable hopefully. The default
 //! here is `Owner`, so an ordinary `cargo test` never needs a privileged host
 //! action; the daemon opts in when the deployment has been prepared.
+//!
+//! # Root is let in whenever the host allows it
+//!
+//! Without an ACL option the kernel refuses root too, so a `sudo` command that
+//! resolves a path through the workspace -- `sudo setcap bazel-out/...` on a
+//! symlink into the Bazel output base -- fails with a bare `EACCES`. Letting root
+//! in (`allow_root`) protects nothing: root already reads the clone and the cache
+//! behind the mount, and the kernel's restriction guards against a hostile
+//! filesystem, which this daemon is not. It needs the same `user_allow_other` as
+//! `allow_other`, so the host turns it on exactly when
+//! [`host_allows_other_users`] says so, and other UIDs stay refused.
 
 use std::path::Path;
 
@@ -33,6 +44,9 @@ pub struct MountConfig {
   pub threads: usize,
   /// Whether a different UID may read the mount. Requires `user_allow_other`.
   pub allow_other: bool,
+  /// Whether root may, when `allow_other` does not already admit it. Requires
+  /// `user_allow_other` too; see the module docs.
+  pub allow_root: bool,
   /// Ask the kernel to unmount if the daemon dies. Requires `allow_other`, and
   /// therefore the same host prerequisite; when unavailable, orphan cleanup is
   /// the orchestrator's job and a leaked mount is visible and inert (`ENOTCONN`)
@@ -48,6 +62,7 @@ impl Default for MountConfig {
       // compute: the work itself runs on the tokio runtime.
       threads: 4,
       allow_other: false,
+      allow_root: false,
       auto_unmount: false,
     }
   }
@@ -86,6 +101,8 @@ impl MountConfig {
     config.mount_options = mount_options;
     config.acl = if self.allow_other {
       SessionACL::All
+    } else if self.allow_root {
+      SessionACL::RootAndOwner
     } else {
       SessionACL::Owner
     };
@@ -93,6 +110,16 @@ impl MountConfig {
     config.clone_fd = true;
     config
   }
+}
+
+/// Whether `/etc/fuse.conf` lets this non-root user mount with `allow_other`,
+/// which both `allow_other` and `allow_root` need: `fusermount3` refuses either
+/// without it. An unreadable file is a no. A daemon running as root does not
+/// need the answer: it owns the mount, so `Owner` already admits root.
+pub fn host_allows_other_users() -> bool {
+  std::fs::read_to_string("/etc/fuse.conf")
+    .map(|conf| conf.lines().any(|line| line.trim() == "user_allow_other"))
+    .unwrap_or(false)
 }
 
 /// Mount, returning the background session that owns the FUSE connection.
@@ -125,6 +152,7 @@ mod tests {
     // would make a privileged host action a prerequisite of the ordinary suite.
     let config = MountConfig::default();
     assert!(!config.allow_other);
+    assert!(!config.allow_root);
     assert_eq!(config.to_fuser_config().acl, SessionACL::Owner);
   }
 

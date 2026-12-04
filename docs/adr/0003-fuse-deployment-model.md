@@ -403,3 +403,22 @@ invalidated the same way. With every change behind the kernel accounted for,
 (`eden/fs/docs/Caching.md`), and the re-pin no longer waits out the last
 negative answer. Measured numbers are in
 `plans/20261001-1858-lessons-from-peer-systems.md`, Phase 3.
+
+## Amendment, 2026-12-04: root is let in whenever the host allows it
+
+A mount with no ACL option refuses root as well as other users, so `sudo` on a
+path through a workspace fails with a bare `EACCES`. The case that surfaced it
+was `sudo setcap bazel-out/...`, a symlink into the Bazel output base that root
+could not resolve. Keeping root out protects nothing: root already reads the
+clone and the cache behind the mount, and the kernel's restriction guards
+against a hostile filesystem, which the daemon is not.
+
+The host now mounts with `allow_root` (`fuser`'s `SessionACL::RootAndOwner`)
+whenever `/etc/fuse.conf` has `user_allow_other`. The kernel then sees
+`allow_other`, and `fuser` refuses every UID except the owner and root.
+Without `user_allow_other` the mount stays owner-only and the host logs a
+warning. `--allow-other` still opts in every UID, and `auto_unmount` still
+comes only with it. The decision is made per mount and not recorded in
+`mount.json`, so a remount follows the host it lands on. The test harness
+mounts with `MountConfig::default()` (`Owner`), so section 2's rule that
+`cargo test` needs no privileged host action still holds.
