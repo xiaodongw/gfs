@@ -74,6 +74,7 @@ use gfs_types::{BytePath, EntryKind, HashAlgorithm, ObjectId, TreeEntryInfo};
 use gfs_overlay::OverlayEntry;
 
 use crate::passthrough::{GitMeta, OdbNode};
+use crate::snapshot::TreeSnapshot;
 
 /// The FUSE root inode. Fixed by the protocol, not by us.
 pub const ROOT_INO: u64 = 1;
@@ -214,31 +215,45 @@ impl BaseEntry {
   }
 }
 
-/// [`Node`] as a live record stores it.
+/// [`Node`] as a live record stores it: 16 bytes, so a [`Live`] is 32.
+///
+/// A whole-tree walk leaves the kernel holding every inode it touched --
+/// 2.4 M on universe after a `grep -r` -- so a record's size is the daemon's
+/// memory. A base entry of the pinned commit is its entry number in the
+/// commit's tree snapshot, which holds everything else about it already;
+/// anything else is boxed.
 #[derive(Clone, Debug)]
 enum Stored {
-  Base(BaseEntry),
+  Snap(u32),
+  Base(Box<BaseEntry>),
   Overlay(Box<OverlayEntry>),
-  Git(GitMeta),
-  Odb(OdbNode),
+  Git(Box<GitMeta>),
+  Odb(Box<OdbNode>),
 }
 
 impl Stored {
+  /// Stored without the snapshot: boxed.
   fn of(node: Node) -> Stored {
     match node {
-      Node::Base(entry) => Stored::Base(BaseEntry::of(entry)),
+      Node::Base(entry) => Stored::Base(Box::new(BaseEntry::of(entry))),
       Node::Overlay(entry) => Stored::Overlay(entry),
-      Node::Git(meta) => Stored::Git(meta),
-      Node::Odb(node) => Stored::Odb(node),
+      Node::Git(meta) => Stored::Git(Box::new(meta)),
+      Node::Odb(node) => Stored::Odb(Box::new(node)),
     }
   }
 
-  fn node(&self, path: &BytePath) -> Node {
+  fn node(&self, path: &BytePath, snapshot: Option<&TreeSnapshot>) -> Node {
     match self {
+      Stored::Snap(entry) => Node::Base(
+        snapshot
+          .expect("a snapshot record outlives its snapshot only materialized")
+          .entry(*entry)
+          .info(path.clone()),
+      ),
       Stored::Base(entry) => Node::Base(entry.entry(path.clone())),
       Stored::Overlay(entry) => Node::Overlay(entry.clone()),
-      Stored::Git(meta) => Node::Git(*meta),
-      Stored::Odb(node) => Node::Odb(node.clone()),
+      Stored::Git(meta) => Node::Git(**meta),
+      Stored::Odb(node) => Node::Odb((**node).clone()),
     }
   }
 
@@ -250,9 +265,20 @@ impl Stored {
     }
   }
 
-  fn is_regular_file(&self) -> bool {
+  fn kind(&self, snapshot: Option<&TreeSnapshot>) -> Option<EntryKind> {
     match self {
-      Stored::Base(entry) => matches!(entry.kind, EntryKind::Regular | EntryKind::Executable),
+      Stored::Snap(entry) => snapshot.map(|s| s.entry(*entry).kind()),
+      Stored::Base(entry) => Some(entry.kind),
+      _ => None,
+    }
+  }
+
+  fn is_regular_file(&self, snapshot: Option<&TreeSnapshot>) -> bool {
+    match self {
+      Stored::Snap(_) | Stored::Base(_) => matches!(
+        self.kind(snapshot),
+        Some(EntryKind::Regular | EntryKind::Executable)
+      ),
       Stored::Overlay(entry) => matches!(
         entry.kind,
         gfs_overlay::OverlayKind::Regular | gfs_overlay::OverlayKind::Executable
@@ -262,9 +288,12 @@ impl Stored {
     }
   }
 
-  fn is_dir(&self) -> bool {
+  fn is_dir(&self, snapshot: Option<&TreeSnapshot>) -> bool {
     match self {
-      Stored::Base(entry) => matches!(entry.kind, EntryKind::Directory | EntryKind::Gitlink),
+      Stored::Snap(_) | Stored::Base(_) => matches!(
+        self.kind(snapshot),
+        Some(EntryKind::Directory | EntryKind::Gitlink)
+      ),
       Stored::Overlay(entry) => entry.kind.is_dir(),
       Stored::Git(meta) => meta.kind == fuser::FileType::Directory,
       Stored::Odb(node) => node.is_dir(),
@@ -368,6 +397,16 @@ impl Entries {
   }
 
   /// Every named number, the root's included.
+  fn live_mut(&mut self) -> impl Iterator<Item = &mut Live> + '_ {
+    self
+      .pages
+      .iter_mut()
+      .flatten()
+      .flat_map(|page| page.iter_mut())
+      .chain(self.sparse.values_mut())
+      .filter_map(|entry| entry.live.as_deref_mut())
+  }
+
   fn named(&self) -> impl Iterator<Item = (u64, &Entry)> + '_ {
     self
       .all()
@@ -415,6 +454,8 @@ pub struct InodeTable {
   /// Named numbers unused at the last sweep plan and not walked through
   /// since. The next plan drops what is still here.
   idle: Numbers,
+  /// The pinned commit's tree, when the source has one: see [`Stored`].
+  snapshot: Option<std::sync::Arc<TreeSnapshot>>,
 }
 
 /// Names past the held ones below which a sweep is not worth its pause:
@@ -509,6 +550,7 @@ impl InodeTable {
       name_bytes: 0,
       content_holders: HashMap::new(),
       idle: Numbers::default(),
+      snapshot: None,
     };
     *table.entries.slot(ROOT_INO) = Entry {
       parent: 0,
@@ -657,7 +699,7 @@ impl InodeTable {
     let path = self.path_of(ino)?;
     Some(Record {
       ino,
-      node: live.node.node(&path),
+      node: live.node.node(&path, self.snapshot.as_deref()),
       path,
       generation: u64::from(live.generation),
     })
@@ -702,12 +744,72 @@ impl InodeTable {
     }
   }
 
+  /// How `ino`'s record stores `node`: as its snapshot entry when it is
+  /// one -- found through the parent's record, one binary search -- boxed
+  /// otherwise. An entry that differs from the snapshot's in anything the
+  /// record reports (another commit's, a server's with a ticket) is boxed.
+  fn store(&self, ino: u64, node: Node) -> Stored {
+    let Node::Base(entry) = node else {
+      return Stored::of(node);
+    };
+    match self.snapshot_entry(ino, &entry) {
+      Some(found) => Stored::Snap(found),
+      None => Stored::of(Node::Base(entry)),
+    }
+  }
+
+  fn snapshot_entry(&self, ino: u64, entry: &TreeEntryInfo) -> Option<u32> {
+    let snapshot = self.snapshot.as_deref()?;
+    if entry.blob_ticket.is_some() || ino == ROOT_INO {
+      return None;
+    }
+    let named = self.entries.get(ino)?;
+    let dir = if named.parent == ROOT_INO {
+      0
+    } else {
+      match &self.live_of(named.parent)?.node {
+        Stored::Snap(parent) => snapshot.entry(*parent).dir?,
+        _ => return None,
+      }
+    };
+    let found = snapshot.find(dir, &named.name)?;
+    let stored = snapshot.entry(found);
+    (stored.mode == entry.mode
+      && stored.size == entry.size
+      && stored.oid.as_slice() == entry.oid.as_bytes()
+      && stored.symlink_target == entry.symlink_target.as_deref())
+    .then_some(found)
+  }
+
+  /// Change the snapshot records are stored against. Records of the old one
+  /// are copied out of it first: the kernel may hold them past a re-pin.
+  pub fn set_snapshot(&mut self, snapshot: Option<std::sync::Arc<TreeSnapshot>>) {
+    let same = match (&self.snapshot, &snapshot) {
+      (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+      (None, None) => true,
+      _ => false,
+    };
+    if same {
+      return;
+    }
+    if let Some(old) = self.snapshot.take() {
+      for live in self.entries.live_mut() {
+        if let Stored::Snap(entry) = live.node {
+          let info = old.entry(entry).info(BytePath::root());
+          live.node = Stored::Base(Box::new(BaseEntry::of(info)));
+        }
+      }
+    }
+    self.snapshot = snapshot;
+  }
+
   /// Point a live record at a new node, keeping the content index straight.
   fn set_node(&mut self, ino: u64, node: Node) {
+    let stored = self.store(ino, node);
     let Some(live) = self.live_mut(ino) else {
       return;
     };
-    let old = std::mem::replace(&mut live.node, Stored::of(node));
+    let old = std::mem::replace(&mut live.node, stored);
     let (old, new) = (old.content(), live.node.content());
     if old != new {
       self.unhold(old);
@@ -910,7 +1012,10 @@ impl InodeTable {
     self.unindex(moving);
     self.name(moving, to_parent, to_name);
 
-    let may_have_children = self.live_of(moving).is_none_or(|live| live.node.is_dir());
+    let snapshot = self.snapshot.as_deref();
+    let may_have_children = self
+      .live_of(moving)
+      .is_none_or(|live| live.node.is_dir(snapshot));
     if !may_have_children {
       return vec![(moving, to.clone())];
     }
@@ -960,7 +1065,7 @@ impl InodeTable {
         generation
       }
       None => {
-        let stored = Stored::of(node.clone());
+        let stored = self.store(ino, node.clone());
         self.hold(stored.content());
         self.entries.slot(ino).live = Some(Box::new(Live {
           node: stored,
@@ -1045,7 +1150,12 @@ impl InodeTable {
   ///
   /// The result is `(parent inode, name)` pairs because that is what
   /// `FUSE_NOTIFY_INVAL_ENTRY` takes, and it is exactly what a name is.
-  pub fn repin(&mut self, root: TreeEntryInfo) -> Vec<StaleEntry> {
+  pub fn repin(
+    &mut self,
+    root: TreeEntryInfo,
+    snapshot: Option<std::sync::Arc<TreeSnapshot>>,
+  ) -> Vec<StaleEntry> {
+    self.set_snapshot(snapshot);
     self.set_node(ROOT_INO, Node::Base(root));
     let held: Vec<u64> = self
       .entries
@@ -1063,7 +1173,7 @@ impl InodeTable {
       // kernel would otherwise keep the old size. Directories keep theirs, so
       // a shell's working directory survives the switch.
       if let Some(live) = entry.live.as_deref_mut() {
-        if live.node.is_regular_file() {
+        if live.node.is_regular_file(self.snapshot.as_deref()) {
           live.generation = live.generation.wrapping_add(1);
         }
       }
@@ -1092,9 +1202,10 @@ impl InodeTable {
     }
     let parent = self.resolve(parent)?;
     let ino = self.child(parent, name);
+    let snapshot = self.snapshot.clone();
     let ino = match ino.and_then(|ino| Some((ino, self.live_mut(ino)?))) {
       Some((ino, live)) => {
-        if live.node.is_regular_file() {
+        if live.node.is_regular_file(snapshot.as_deref()) {
           live.generation = live.generation.wrapping_add(1);
         }
         Some(ino)

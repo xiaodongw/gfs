@@ -1179,6 +1179,7 @@ impl Gfs {
     let snapshot_time = client.binding().snapshot_time;
     let budget = crate::budget::HydrationBudget::new(config.hydration_budget_bytes);
     let mut inodes = InodeTable::new(root);
+    inodes.set_snapshot(client.tree_snapshot());
     // The numbers a previous process handed out, before any new one is issued.
     inodes.seed(&overlay.entries());
     Arc::new(Gfs {
@@ -1681,8 +1682,9 @@ impl Gfs {
       let mut inodes = self.inodes.lock().expect("inode table");
       let mut slot = self.pinned.write().expect("pinned commit");
       inodes.seed(&pinned.overlay.entries());
+      let snapshot = pinned.client.tree_snapshot();
       *slot = Arc::new(pinned);
-      inodes.repin(root)
+      inodes.repin(root, snapshot)
     };
     // Every absence the kernel may cache, taken *after* the swap: a lookup
     // that resolved against the old commit either recorded its name before
@@ -1934,11 +1936,10 @@ impl Gfs {
       self.bump(|s| s.listing_hits += 1);
       return Ok(listing);
     }
-    // The whole tree is on hand: a miss costs a copy out of it, nothing more.
+    // The whole tree is on hand: a listing is a copy out of it, cheaper to
+    // make again than to keep -- the snapshot is the cache.
     if let Some(snapshot) = pinned.client.tree_snapshot() {
-      let listing = Arc::new(Listing::new(snapshot.list(dir)?));
-      pinned.listings.insert(dir, Arc::clone(&listing));
-      return Ok(listing);
+      return Ok(Arc::new(Listing::new(snapshot.list(dir)?)));
     }
 
     // A recursive fetch may already be on its way to this directory. Waiting for

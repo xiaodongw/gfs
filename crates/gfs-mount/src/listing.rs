@@ -39,24 +39,32 @@ use gfs_types::{BytePath, TreeEntryInfo};
 #[derive(Debug)]
 pub struct Listing {
   entries: Vec<TreeEntryInfo>,
-  by_name: HashMap<Vec<u8>, usize>,
+  /// Built on the first [`Listing::get`]: a listing made to be read once
+  /// (local mode's, out of the tree snapshot) never needs it.
+  by_name: std::sync::OnceLock<HashMap<Vec<u8>, usize>>,
 }
 
 impl Listing {
   /// Build from the concatenation of every page of a directory.
   pub fn new(entries: Vec<TreeEntryInfo>) -> Listing {
-    let by_name = entries
-      .iter()
-      .enumerate()
-      .map(|(i, entry)| (entry.path.file_name().unwrap_or_default().to_vec(), i))
-      .collect();
-    Listing { entries, by_name }
+    Listing {
+      entries,
+      by_name: std::sync::OnceLock::new(),
+    }
   }
 
   /// The entry for a child name. `None` is definitive: the pin has no such
   /// child, now and for the life of the pin.
   pub fn get(&self, name: &[u8]) -> Option<&TreeEntryInfo> {
-    self.by_name.get(name).map(|i| &self.entries[*i])
+    let by_name = self.by_name.get_or_init(|| {
+      self
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| (entry.path.file_name().unwrap_or_default().to_vec(), i))
+        .collect()
+    });
+    by_name.get(name).map(|i| &self.entries[*i])
   }
 
   /// Every entry, in the server's listing order.

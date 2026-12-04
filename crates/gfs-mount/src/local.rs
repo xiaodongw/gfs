@@ -65,10 +65,13 @@ use crate::source::{
 
 /// Bytes of inflated blobs kept in memory per clone.
 ///
-/// A build's hot set — the headers and modules it opens again and again — fits
-/// comfortably; a whole-tree read streams through it. Sized so that ten mounted
-/// clones on one host stay well inside a developer machine's memory.
-pub const BLOB_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+/// Small, because it is not the cache a reader re-reads from: the kernel
+/// keeps a file's pages once read (zero-message open keeps the page cache),
+/// so what lands here is a blob between its inflate and the reads that
+/// copy it out -- a large file's 128 KiB reads, and the walk prefetch's
+/// window ahead of its reader. 256 MiB of it was a quarter of the daemon
+/// after a whole-tree `grep`.
+pub const BLOB_MEMORY_BYTES: u64 = 96 * 1024 * 1024;
 
 /// Bytes of decoded trees kept per clone.
 ///
@@ -1434,7 +1437,7 @@ const PREFETCH_WORKERS: usize = 16;
 /// to be read next.
 const PREFETCH_DIRS: usize = 64;
 /// How far ahead of the reader the prefetch may run, in inflated bytes.
-const PREFETCH_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
+const PREFETCH_AHEAD_BYTES: u64 = 32 * 1024 * 1024;
 /// Files larger than this are left to their reader: one would take a large
 /// share of the window, and a reader of a big file pays its inflate once
 /// over many reads.
