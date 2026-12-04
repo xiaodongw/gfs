@@ -466,26 +466,65 @@ struct DirState {
 /// read a base file in at least [`WALKER_READ_DIRS`] of the last
 /// [`WALKER_DIRS`] directories it listed. Forgotten after
 /// [`WALKER_IDLE`] without a listing.
+///
+/// The same record tells a *stat* walker -- one that looks up the files it
+/// listed: `find -printf %s`, `ls -lR`, Bazel's `--watchfs` walk, `grep -r`
+/// -- from one that only lists and descends (`find -name`, Git's untracked
+/// scan), and that decides what a `readdirplus` reply carries (see
+/// [`GfsFilesystem::readdirplus`]). A thread that looked up half the files
+/// of a directory it listed, or [`STAT_WALK_LOOKUPS`] of them, is given
+/// attributes for its next [`STAT_WALK_LISTINGS`] listings that hold files:
+/// once it has them it stops looking up, so there is nothing left to watch,
+/// and the one plain listing after them is what re-arms it. Git's untracked
+/// scan arms it in a directory of one or two files whose `.gitignore` it
+/// reads: on universe, 9% more inodes than plain `readdir`, in the same
+/// time. Asking for two lookups everywhere keeps Git plain and costs a stat
+/// walk of a sparse tree 30x the lookups.
 #[derive(Default)]
 struct Walkers {
   by_thread: HashMap<u32, Walker>,
 }
 
 struct Walker {
-  /// Recently listed directories (path hashes), with whether a file in each
-  /// was read since.
-  listed: std::collections::VecDeque<(u64, bool)>,
+  /// Recently listed directories, most recent last.
+  listed: std::collections::VecDeque<Listed>,
   last: std::time::Instant,
+  /// Listings holding files still to be answered with attributes.
+  stat_listings: u32,
+}
+
+struct Listed {
+  /// The path's hash.
+  dir: u64,
+  /// Children that are not directories.
+  files: u32,
+  /// Whether a file in it was read since it was listed.
+  read: bool,
+  /// Files in it looked up since it was listed.
+  looked_up: u32,
+}
+
+/// What [`Walkers::listed`] found the thread to be, before this listing.
+#[derive(Clone, Copy, Debug, Default)]
+struct Walking {
+  /// Reads the files it lists: its next directory's files are inflated
+  /// ahead of it.
+  reads: bool,
+  /// Looks up the files it lists: its listings carry their attributes.
+  stats: bool,
 }
 
 const WALKER_DIRS: usize = 8;
 const WALKER_READ_DIRS: usize = 2;
 const WALKER_IDLE: Duration = Duration::from_secs(30);
 const WALKER_THREADS: usize = 1024;
+const STAT_WALK_LOOKUPS: u32 = 4;
+const STAT_WALK_LISTINGS: u32 = 64;
 
 impl Walkers {
-  /// Note a listing; returns whether the thread is a walker.
-  fn listed(&mut self, thread: u32, dir: u64) -> bool {
+  /// Note a listing of `files` files; returns what the thread was walking
+  /// like before it.
+  fn listed(&mut self, thread: u32, dir: u64, files: u32) -> Walking {
     let now = std::time::Instant::now();
     if self.by_thread.len() >= WALKER_THREADS {
       self
@@ -495,14 +534,24 @@ impl Walkers {
     let walker = self.by_thread.entry(thread).or_insert_with(|| Walker {
       listed: std::collections::VecDeque::new(),
       last: now,
+      stat_listings: 0,
     });
     if now.duration_since(walker.last) >= WALKER_IDLE {
       walker.listed.clear();
+      walker.stat_listings = 0;
     }
     walker.last = now;
-    let walking = walker.listed.iter().filter(|(_, read)| *read).count() >= WALKER_READ_DIRS;
-    if walker.listed.back().map(|(d, _)| *d) != Some(dir) {
-      walker.listed.push_back((dir, false));
+    let walking = walker.walking();
+    if files > 0 {
+      walker.stat_listings = walker.stat_listings.saturating_sub(1);
+    }
+    if walker.listed.back().map(|l| l.dir) != Some(dir) {
+      walker.listed.push_back(Listed {
+        dir,
+        files,
+        read: false,
+        looked_up: 0,
+      });
       if walker.listed.len() > WALKER_DIRS {
         walker.listed.pop_front();
       }
@@ -510,14 +559,46 @@ impl Walkers {
     walking
   }
 
+  /// What the thread walks like now, without noting anything.
+  fn walking(&self, thread: u32) -> Walking {
+    self
+      .by_thread
+      .get(&thread)
+      .filter(|w| w.last.elapsed() < WALKER_IDLE)
+      .map(Walker::walking)
+      .unwrap_or_default()
+  }
+
   /// Note a base file read in `dir`.
   fn read(&mut self, thread: u32, dir: u64) {
     if let Some(walker) = self.by_thread.get_mut(&thread) {
-      for (listed, read) in walker.listed.iter_mut() {
-        if *listed == dir {
-          *read = true;
-        }
+      for listed in walker.listed.iter_mut().filter(|l| l.dir == dir) {
+        listed.read = true;
       }
+    }
+  }
+
+  /// Note a file (not a directory) looked up in `dir`.
+  fn looked_up(&mut self, thread: u32, dir: u64) {
+    let Some(walker) = self.by_thread.get_mut(&thread) else {
+      return;
+    };
+    let mut armed = false;
+    for listed in walker.listed.iter_mut().filter(|l| l.dir == dir) {
+      listed.looked_up = listed.looked_up.saturating_add(1);
+      armed |= listed.looked_up >= STAT_WALK_LOOKUPS.min(listed.files.div_ceil(2)).max(1);
+    }
+    if armed {
+      walker.stat_listings = STAT_WALK_LISTINGS;
+    }
+  }
+}
+
+impl Walker {
+  fn walking(&self) -> Walking {
+    Walking {
+      reads: self.listed.iter().filter(|l| l.read).count() >= WALKER_READ_DIRS,
+      stats: self.stat_listings > 0,
     }
   }
 }
@@ -1601,15 +1682,22 @@ impl Gfs {
     Arc::clone(&self.pinned.read().expect("pinned commit"))
   }
 
-  /// A thread started listing a directory: if it is a walker (see
-  /// [`Walkers`]), its base files are what it reads next.
+  /// A thread started listing a directory (see [`Walkers`]): if it reads
+  /// what it lists, its base files are what it reads next.
   fn note_listing(&self, thread: u32, state: &DirState) {
-    let client = self.client();
-    if !client.serves_blobs_in_memory() {
-      return;
-    }
     let dir = entry_hash_base(state.path.as_bytes());
-    if !self.walkers.lock().expect("walkers").listed(thread, dir) {
+    let files = state
+      .children
+      .iter()
+      .filter(|child| child.file_type() != fuser::FileType::Directory)
+      .count();
+    let walking = self.walkers.lock().expect("walkers").listed(
+      thread,
+      dir,
+      u32::try_from(files).unwrap_or(u32::MAX),
+    );
+    let client = self.client();
+    if !walking.reads || !client.serves_blobs_in_memory() {
       return;
     }
     let blobs: Vec<ObjectId> = state
@@ -1633,6 +1721,20 @@ impl Gfs {
       s.prefetched_blobs += blobs.len() as u64;
     });
     client.prefetch_blobs(blobs);
+  }
+
+  /// A thread looked up a file (not a directory: descending is what every
+  /// walker does, stat-ing what it found is not) in `dir`: if it listed
+  /// `dir` lately, it is walking what it lists (see [`Walkers`]).
+  fn note_lookup(&self, thread: u32, dir: &BytePath) {
+    let dir = entry_hash_base(dir.as_bytes());
+    self.walkers.lock().expect("walkers").looked_up(thread, dir);
+  }
+
+  /// Whether a `readdirplus` reply to this thread carries attributes and
+  /// kernel entries, or plain dirents (see [`GfsFilesystem::readdirplus`]).
+  fn readdirplus_full(&self, thread: u32) -> bool {
+    self.walkers.lock().expect("walkers").walking(thread).stats
   }
 
   /// What a kept listing state must have been built from to be current.
@@ -2193,6 +2295,56 @@ impl Gfs {
   /// fixed for the life of the handle.
   /// A directory's listing state, before anything is listed: what `opendir`
   /// stores behind a handle, and what a handle-less `readdir` builds.
+  /// The listing state a `readdir` or `readdirplus` call reads from: its
+  /// handle's, or under zero-message opendir the one kept from this
+  /// listing's earlier calls, or a new one -- with the key to keep that one
+  /// under once it is filled, when it is a merged-view directory.
+  fn listing_state(
+    &self,
+    ino: u64,
+    fh: u64,
+  ) -> Result<(Arc<tokio::sync::Mutex<DirState>>, Option<ListingKey>), Errno> {
+    if !(self.zero_message_dirs() && fh == 0) {
+      let state = self.dirs.lock().expect("dir handles").get(&fh).cloned();
+      return state.map(|state| (state, None)).ok_or(Errno::EBADF);
+    }
+    let key = self.listing_key();
+    let kept = self
+      .listing_states
+      .lock()
+      .expect("listing states")
+      .get(ino, key);
+    if let Some(state) = kept {
+      return Ok((state, None));
+    }
+    let record = self.record(ino).ok_or(Errno::ESTALE)?;
+    let state = self.dir_state(&record)?;
+    let keep = matches!(record.node, Node::Base(_) | Node::Overlay(_)).then_some(key);
+    Ok((Arc::new(tokio::sync::Mutex::new(state)), keep))
+  }
+
+  /// Keep a filled listing state for the listing's next calls, when
+  /// [`Gfs::listing_state`] said it was worth keeping. Only states of base
+  /// children alone (see [`ListingStates`]).
+  fn keep_listing_state(
+    &self,
+    ino: u64,
+    key: Option<ListingKey>,
+    state: &DirState,
+    state_arc: &Arc<tokio::sync::Mutex<DirState>>,
+  ) {
+    let Some(key) = key else {
+      return;
+    };
+    if state.children.iter().all(|c| matches!(c, Child::Base(_))) {
+      self
+        .listing_states
+        .lock()
+        .expect("listing states")
+        .insert(ino, key, Arc::clone(state_arc));
+    }
+  }
+
   fn dir_state(&self, record: &Record) -> Result<DirState, Errno> {
     let mut state = DirState {
       path: record.path.clone(),
@@ -3481,11 +3633,16 @@ impl Filesystem for GfsFilesystem {
     //   listings inside one directory. Every handler here is already
     //   concurrent across directories; nothing in the listing cache or the
     //   overlay assumes one caller per parent.
-    // * `DO_READDIRPLUS` + `READDIRPLUS_AUTO`: `readdirplus` has always been
-    //   implemented below but never advertised, so the kernel never used it.
-    //   With `AUTO` the kernel asks for it only after seeing a listing followed
-    //   by lookups of the listed names (`ls -l`, a walk that stats), and keeps
-    //   plain `readdir` for a walk that does not.
+    // * `DO_READDIRPLUS`: every listing the kernel does not have cached is
+    //   read with `readdirplus`, and what a reply carries is decided per
+    //   request (see `readdirplus` below): entries with attributes for a
+    //   thread that looks up what it lists, plain dirents for anyone else --
+    //   so ADR 0014's objection, an inode per entry for walks that never
+    //   stat, does not apply. Bazel's `--watchfs` walk of universe:
+    //   66 s -> 27 s. Not `READDIRPLUS_AUTO`: that asks for `readdirplus`
+    //   past a listing's first page only after lookups in between, and a
+    //   walker that reads a whole directory before it stats any of it
+    //   (`find`, `grep -r`: fts) would look up every entry past that page.
     // Symlink caching is deliberately absent: a path keeps its inode number
     // across delete and re-create, and the kernel does not drop a cached link
     // target for a symlink whose inode it already holds.
@@ -3502,7 +3659,8 @@ impl Filesystem for GfsFilesystem {
     //   cache -- it enables neither when both are asked for -- and
     //   passthrough already makes writes direct, so a mount that got
     //   passthrough drops the writeback request and says so.
-    let mut wanted = fuser::InitFlags::FUSE_PARALLEL_DIROPS;
+    let mut wanted =
+      fuser::InitFlags::FUSE_PARALLEL_DIROPS | fuser::InitFlags::FUSE_DO_READDIRPLUS;
     if self.fs.config.writeback_cache {
       if self.fs.passthrough.load(Ordering::Relaxed) == PASSTHROUGH_OFFERED {
         tracing::info!(
@@ -3531,6 +3689,7 @@ impl Filesystem for GfsFilesystem {
     span.name(name.as_bytes());
     let fs = Arc::clone(&self.fs);
     let name = name.as_bytes().to_vec();
+    let thread = req.pid();
     self.spawn(async move {
       let Some(parent) = fs.record(parent.0) else {
         return reply.error(Errno::ESTALE);
@@ -3576,6 +3735,9 @@ impl Filesystem for GfsFilesystem {
       let epoch = fs.negative_epoch();
       match fs.lookup_child(&parent, &name).await {
         Ok(Some(node)) => {
+          if !node.is_dir() {
+            fs.note_lookup(thread, &parent.path);
+          }
           let path = match &node {
             Node::Base(entry) => entry.path.clone(),
             Node::Overlay(entry) => entry.path.clone(),
@@ -4612,41 +4774,10 @@ impl Filesystem for GfsFilesystem {
   ) {
     let span = self.span(Op::Readdir, req, ino);
     let fs = Arc::clone(&self.fs);
-    let mut keep = None;
     let thread = req.pid();
-    let state = if fs.zero_message_dirs() && fh.0 == 0 {
-      // Under zero-message opendir the kernel never sent `opendir`, so the
-      // directory state is the one kept from this listing's earlier calls,
-      // or built from the inode now.
-      let key = fs.listing_key();
-      let kept = fs
-        .listing_states
-        .lock()
-        .expect("listing states")
-        .get(ino.0, key);
-      match kept {
-        Some(state) => state,
-        None => {
-          let Some(record) = fs.record(ino.0) else {
-            return reply.error(Errno::ESTALE);
-          };
-          match fs.dir_state(&record) {
-            Ok(state) => {
-              if matches!(record.node, Node::Base(_) | Node::Overlay(_)) {
-                keep = Some(key);
-              }
-              Arc::new(tokio::sync::Mutex::new(state))
-            }
-            Err(errno) => return reply.error(errno),
-          }
-        }
-      }
-    } else {
-      let state = fs.dirs.lock().expect("dir handles").get(&fh.0).cloned();
-      let Some(state) = state else {
-        return reply.error(Errno::EBADF);
-      };
-      state
+    let (state, mut keep) = match fs.listing_state(ino.0, fh.0) {
+      Ok(found) => found,
+      Err(errno) => return reply.error(errno),
     };
     self.spawn(async move {
       let _span = span;
@@ -4675,14 +4806,7 @@ impl Filesystem for GfsFilesystem {
           fs.bump(|s| s.errors += 1);
           return reply.error(errno_of(&e));
         }
-        if let Some(key) = keep.take() {
-          if state.children.iter().all(|c| matches!(c, Child::Base(_))) {
-            fs.listing_states
-              .lock()
-              .expect("listing states")
-              .insert(ino.0, key, Arc::clone(&state_arc));
-          }
-        }
+        fs.keep_listing_state(ino.0, keep.take(), &state, &state_arc);
         if offset == 0 && cookie == 2 {
           fs.note_listing(thread, &state);
         }
@@ -4731,6 +4855,23 @@ impl Filesystem for GfsFilesystem {
     });
   }
 
+  /// Every listing the kernel does not have cached arrives here (`init`
+  /// asks for `DO_READDIRPLUS`), and what the reply carries depends on the
+  /// caller ([`Walkers`]):
+  ///
+  /// * A thread that looks up the files it lists gets each entry with its
+  ///   attributes. The kernel makes the dentry and inode from the reply and
+  ///   takes a lookup reference on each (counted by
+  ///   [`InodeTable::insert_readdirplus`]), so the `stat` that follows never
+  ///   comes here. A whole-tree stat walk is one request per page of
+  ///   entries instead of one per entry.
+  /// * Anyone else gets plain dirents: `nodeid` 0, which the kernel passes
+  ///   through as a `readdir` entry, with no dentry, inode or reference.
+  ///   That is what ADR 0014 kept `readdirplus` unadvertised for -- an
+  ///   inode per entry for a walk that never stats.
+  ///
+  /// The state is `readdir`'s: the handle's, or under zero-message opendir
+  /// the one kept across the listing's calls.
   fn readdirplus(
     &self,
     req: &Request,
@@ -4741,24 +4882,19 @@ impl Filesystem for GfsFilesystem {
   ) {
     let span = self.span(Op::Readdirplus, req, ino);
     let fs = Arc::clone(&self.fs);
+    let thread = req.pid();
+    let full = fs.readdirplus_full(thread);
     let Some(self_record) = fs.record(ino.0) else {
       return reply.error(Errno::ESTALE);
     };
-    let state = if fs.zero_message_dirs() && fh.0 == 0 {
-      match fs.dir_state(&self_record) {
-        Ok(state) => Arc::new(tokio::sync::Mutex::new(state)),
-        Err(errno) => return reply.error(errno),
-      }
-    } else {
-      let state = fs.dirs.lock().expect("dir handles").get(&fh.0).cloned();
-      let Some(state) = state else {
-        return reply.error(Errno::EBADF);
-      };
-      state
+    let (state, mut keep) = match fs.listing_state(ino.0, fh.0) {
+      Ok(found) => found,
+      Err(errno) => return reply.error(errno),
     };
     self.spawn(async move {
       let _span = span;
-      let mut state = state.lock().await;
+      let state_arc = state;
+      let mut state = state_arc.lock().await;
       let self_attr = fs.attr(&self_record);
       let mut cookie = offset;
       loop {
@@ -4797,6 +4933,10 @@ impl Filesystem for GfsFilesystem {
           fs.bump(|s| s.errors += 1);
           return reply.error(errno_of(&e));
         }
+        fs.keep_listing_state(ino.0, keep.take(), &state, &state_arc);
+        if offset == 0 && cookie == 2 {
+          fs.note_listing(thread, &state);
+        }
         // Find the first child whose cookie is greater than the current offset.
         // Use partition_point for O(log n) lookup, then iterate sequentially.
         let start_idx = state
@@ -4817,6 +4957,29 @@ impl Filesystem for GfsFilesystem {
         let child = state.children[child_idx].clone();
         let name = child.name();
         let path = state.path.join(&name);
+        if !full {
+          // A plain dirent: `nodeid` 0 tells the kernel there is no entry to
+          // link, so it takes no reference and makes no inode, exactly as
+          // `readdir` would have. The number still goes in the dirent.
+          let child_ino = {
+            let mut table = fs.inodes.lock().expect("inode table");
+            let record = table.insert_lookup(path, child.node());
+            table.forget(record.ino, 1);
+            record.ino
+          };
+          if reply.add(
+            INodeNo(0),
+            next_cookie,
+            OsStr::from_bytes(&name),
+            &Duration::ZERO,
+            &dirent_attr(child_ino, child.file_type()),
+            GENERATION,
+          ) {
+            break;
+          }
+          cookie = next_cookie;
+          continue;
+        }
         let record = fs
           .inodes
           .lock()
@@ -5816,6 +5979,16 @@ fn negative_attr() -> FileAttr {
     rdev: 0,
     blksize: 4096,
     flags: 0,
+  }
+}
+
+/// What a plain dirent in a `readdirplus` reply needs: the number and the
+/// type. The kernel reads nothing else of an entry whose `nodeid` is 0.
+fn dirent_attr(ino: u64, kind: fuser::FileType) -> FileAttr {
+  FileAttr {
+    ino: INodeNo(ino),
+    kind,
+    ..negative_attr()
   }
 }
 

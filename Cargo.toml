@@ -21,8 +21,10 @@ members = [
 
 # `spikes/` is its own workspace on purpose. Those crates exist to produce M0
 # measurements and are expected to be deleted, not maintained, so they must not
-# share this workspace's dependency resolution or lint policy.
-exclude = ["spikes"]
+# share this workspace's dependency resolution or lint policy. `vendor/` holds
+# patched copies of upstream crates (see `[patch.crates-io]`), which keep
+# upstream's code and lints.
+exclude = ["spikes", "vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -153,3 +155,10 @@ tempfile = "3"
 # Test-only: mapping the seeded index the way gitstatusd does, to pin that a
 # re-seed replaces it by rename rather than truncating under a live mmap.
 memmap2 = "0.9"
+
+# fuser 0.18 with one change (vendor/fuser/GFS-PATCH.md): a `readdirplus`
+# entry's `nodeid` is the `ino` argument rather than the attributes' inode
+# number, so an entry can be a plain dirent (`nodeid` 0) in the same reply
+# as full ones. Drop this when upstream lets the two differ.
+[patch.crates-io]
+fuser = { path = "vendor/fuser" }

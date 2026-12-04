@@ -99,6 +99,8 @@ is local mode's.
   the kernel's first read of every directory a `readdirplus`, a dentry and an
   inode per entry, for walks that never stat. Plain `readdir` plus the
   kernel's listing cache is what `git status` and `git add -A` want.
+  *(Amended 2026-12-04, below: advertised, with the reply decided per
+  request.)*
 - **What is left is the kernel's own floor**: one round trip for `open`, one
   for `release`, and for a directory `opendir` and `releasedir`. On this
   machine (WSL2, 6.18) a round trip is 16–25 µs; the daemon now sits within
@@ -122,3 +124,44 @@ is local mode's.
   refused without `CAP_SYS_ADMIN`, so it is a deployment decision — a file
   capability on `gfs-fuse` — and is recorded in the benchmark as the next
   lever rather than taken here.
+
+## Amendment, 2026-12-04: `readdirplus` per request
+
+The objection above is to what a `readdirplus` reply *carries*, not to the
+request, and a reply can carry plain dirents: an entry whose `nodeid` is 0 is
+passed through as a `readdir` entry, with no dentry, inode or reference
+(`fuse_direntplus_link`). So `DO_READDIRPLUS` is advertised and each reply is
+decided for its caller: entries with attributes for a thread that looks up
+the files it lists, plain dirents for everyone else. `fuser` 0.18 writes the
+attributes' inode number as the `nodeid`, so it is vendored with that one
+change (`vendor/fuser/GFS-PATCH.md`).
+
+A *stat walker* is a thread that looked up half the files (or four) of a
+directory it listed; it gets attributes for its next 64 listings that hold
+files, then one plain listing that re-arms it. A lookup of a directory does
+not count -- every walker descends. Git's untracked scan reads a listed
+directory's `.gitignore`, which arms it in directories of one or two
+files: a cold `git status --untracked-files=all` left 568 k kernel inodes
+against 519 k with plain `readdir` (+9%), in the same 35 s. Asking for two
+lookups everywhere keeps Git at 519 k but costs `find -printf %s` over a
+sparse 230 k-entry tree 132 k lookups instead of 4.2 k.
+`READDIRPLUS_AUTO` is not used: past a listing's first page it asks for
+`readdirplus` only after lookups in between, and fts-based walkers (`find`,
+`grep -r`) read a whole directory before they stat any of it.
+
+Measured on universe (2.4 M entries, 518 k directories, kernel 5.4, local
+mode), before and after:
+
+| | before | after |
+|---|---:|---:|
+| Bazel `--watchfs` walk at server start | 66 s | 27 s |
+| `bazel build` after `bazel shutdown` (ext4 worktree: 47–52 s) | 85.2 s | 43.3 s |
+| `bazel build`, fresh output base, warm remote cache (worktree: 216 s) | 277 s | 228 s |
+| `grep -rIl` over the tree, page cache dropped (worktree: 222 s) | 185 s | 152 s |
+| `find -printf %s` over 230 k entries: lookups | 230 k | 4.2 k |
+| `os.scandir` walk of 339 k entries, no stat: listing requests | 117.7 k | 121.3 k |
+| same walk: lookups (its descents, one per directory) | 58.6 k | 58.6 k |
+
+The last two rows are the price for a walk that does not stat: plain
+dirents in the `readdirplus` format are larger, so a big directory takes a
+few more requests, and nothing else changes.
