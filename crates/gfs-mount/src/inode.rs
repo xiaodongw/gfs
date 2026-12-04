@@ -1031,6 +1031,23 @@ impl InodeTable {
       .collect()
   }
 
+  /// `unlink(2)` or `rmdir(2)` took `path` away: its number goes with the
+  /// object it named, and whatever is created there next is numbered afresh.
+  ///
+  /// The kernel finds inodes by number. One it still holds for the removed
+  /// object -- an open descriptor, an async `RELEASEDIR` from `rm -rf` still in
+  /// flight -- would otherwise be handed back as the new object: a directory
+  /// the VFS has marked dead, so creating anything in it is `ENOENT`, or a file
+  /// whose old descriptor now reads the new bytes. The rename of a replaced
+  /// destination does the same, for the same reason.
+  pub fn removed(&mut self, path: &BytePath) {
+    if let Some(ino) = self.resolve(path.as_bytes()) {
+      if ino != ROOT_INO {
+        self.unindex(ino);
+      }
+    }
+  }
+
   /// Replace what a live inode is backed by, keeping its number and its counts.
   pub fn refresh(&mut self, ino: u64, node: Node) {
     self.set_node(ino, node);

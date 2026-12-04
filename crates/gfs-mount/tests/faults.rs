@@ -357,3 +357,40 @@ async fn a_read_only_state_directory_fails_the_write_rather_than_the_mount() {
   assert_eq!(error.raw_os_error(), Some(libc::EIO), "{error}");
   assert!(mount.overlay.recovery().is_clean());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_recreated_while_the_kernel_holds_the_removed_one_is_a_new_inode() {
+  // The kernel finds inodes by number. If the recreated path got the removed
+  // one's number back, a directory would come back dead (creating in it is
+  // ENOENT -- what `rm -rf src && mkdir src` hit under load, while an async
+  // RELEASEDIR still held the old inode) and a descriptor on a deleted file
+  // would read the new file's bytes. Descriptors held open make it certain.
+  let backend = Backend::start("basic").await;
+  let mount = Mount::new(&backend, "main").await;
+  let root = mount.path.clone();
+
+  let (created, file) = on_fs(move || {
+    use std::os::unix::fs::MetadataExt;
+    let dir = std::fs::File::open(root.join("src")).unwrap();
+    std::fs::remove_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    let created = std::fs::write(root.join("src/only.rs"), b"fn only() {}\n").map_err(|e| e.kind());
+    drop(dir);
+
+    let mut old = std::fs::File::open(root.join("README.md")).unwrap();
+    let old_ino = old.metadata().unwrap().ino();
+    let mut before = String::new();
+    old.read_to_string(&mut before).unwrap();
+    std::fs::remove_file(root.join("README.md")).unwrap();
+    std::fs::write(root.join("README.md"), b"new\n").unwrap();
+    let new_ino = std::fs::metadata(root.join("README.md")).unwrap().ino();
+    old.seek(SeekFrom::Start(0)).unwrap();
+    let mut after = String::new();
+    old.read_to_string(&mut after).unwrap();
+    (created, (old_ino != new_ino, before == after))
+  })
+  .await;
+
+  assert_eq!(created, Ok(()), "creating in the recreated directory");
+  assert_eq!(file, (true, true), "(a new number, the old descriptor reads the old bytes)");
+}

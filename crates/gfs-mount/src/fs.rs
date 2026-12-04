@@ -5716,6 +5716,7 @@ impl Gfs {
           }
         })
         .await?;
+      self.inodes.lock().expect("inode table").removed(&path);
       if let Some(ino) = victim_ino {
         let file = cached.or_else(|| opened.lock().expect("victim").take());
         if let Some(file) = file {
@@ -5743,6 +5744,7 @@ impl Gfs {
       .mutation(move || overlay.remove(&target, resolved.base, dir, expect_dir, empty))
       .await
       .map_err(|e| errno_of_overlay(&e))?;
+    self.inodes.lock().expect("inode table").removed(&path);
     self.reap_released();
     self.republish_parent(&parent);
     Ok(())
