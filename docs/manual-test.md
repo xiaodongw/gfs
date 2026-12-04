@@ -114,6 +114,12 @@ unmounts everything and stops the process.
 start one to answer — otherwise the answer would always be yes. That makes it
 usable in a script.
 
+**`gfs mounts` lists every gfs workspace on the machine**, whichever host
+serves it, from the kernel's mount table. A workspace whose daemon is dead or
+wedged shows as `unreachable` instead of hanging the listing. That is the one
+`gfs daemon status` cannot show, and `fusermount3 -u` clears it. `--json` is
+for scripts.
+
 ### The shared blob cache is worth seeing
 
 Two views of one repository share a cache, so the second pays nothing for blobs

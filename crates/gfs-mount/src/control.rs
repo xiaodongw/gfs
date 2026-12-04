@@ -730,17 +730,32 @@ fn code_from_wire(s: &str) -> ErrorCode {
 /// Synchronous and dependency-free on purpose: this is what the CLI calls, and
 /// the CLI should not need a runtime to ask a local daemon a question.
 pub fn call(socket: &Path, request: &Request) -> Result<Response, GfsError> {
-  roundtrip(socket, request)
+  roundtrip(socket, request, None)
+}
+
+/// [`call`], failing with `Unavailable` instead of waiting past `timeout` for
+/// the reply. For a caller polling many daemons (`gfs mounts`), where one wedged
+/// daemon must not hang the answer about the rest.
+pub fn call_with_timeout(
+  socket: &Path,
+  request: &Request,
+  timeout: std::time::Duration,
+) -> Result<Response, GfsError> {
+  roundtrip(socket, request, Some(timeout))
 }
 
 /// Send one request to a host socket and read its reply.
 pub fn call_host(socket: &Path, request: &HostRequest) -> Result<HostResponse, GfsError> {
-  roundtrip(socket, request)
+  roundtrip(socket, request, None)
 }
 
 /// One line out, one line back. Shared by both vocabularies because the framing
 /// is the protocol — the only thing that differs is what the line decodes to.
-fn roundtrip<Req, Res>(socket: &Path, request: &Req) -> Result<Res, GfsError>
+fn roundtrip<Req, Res>(
+  socket: &Path,
+  request: &Req,
+  timeout: Option<std::time::Duration>,
+) -> Result<Res, GfsError>
 where
   Req: serde::Serialize,
   Res: serde::de::DeserializeOwned,
@@ -762,6 +777,10 @@ where
       ),
     )
   })?;
+  // `None` blocks, as before. std refuses only a zero duration, which would
+  // leave the stream blocking too.
+  let _ = stream.set_read_timeout(timeout);
+  let _ = stream.set_write_timeout(timeout);
   let mut line = serde_json::to_string(request)
     .map_err(|e| GfsError::internal(format!("encoding a control request: {e}")))?;
   line.push('\n');
@@ -780,10 +799,14 @@ where
 
   let mut reply = String::new();
   BufReader::new(&stream).read_line(&mut reply).map_err(|e| {
-    GfsError::new(
-      ErrorCode::Unavailable,
-      format!("control read: {}", e.kind()),
-    )
+    let message = match (e.kind(), timeout) {
+      // What a read timeout surfaces as on a Unix socket.
+      (std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut, Some(t)) => {
+        format!("the daemon did not answer within {t:?}")
+      }
+      (kind, _) => format!("control read: {kind}"),
+    };
+    GfsError::new(ErrorCode::Unavailable, message)
   })?;
   if reply.trim().is_empty() {
     return Err(GfsError::new(

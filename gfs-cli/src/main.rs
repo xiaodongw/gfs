@@ -229,6 +229,13 @@ enum Command {
     state_dir: Option<PathBuf>,
   },
 
+  /// Every gfs workspace mounted on this machine, whichever host serves it,
+  /// including orphans a dead daemon left behind.
+  Mounts {
+    #[arg(long)]
+    json: bool,
+  },
+
   /// Unmount a workspace if it is mounted, then delete its directory.
   ///
   /// Takes the path directly, so it runs from anywhere. Refuses a directory
@@ -1387,6 +1394,15 @@ async fn main() -> Result<()> {
   let cli = Cli::parse();
 
   match &cli.command {
+    Command::Mounts { json } => {
+      let entries = gfs_cli::mounts::list().context("reading /proc/self/mountinfo")?;
+      if *json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+      } else {
+        gfs_cli::mounts::print_table(&entries);
+      }
+    }
+
     Command::Version => {
       println!("gfs {}", env!("CARGO_PKG_VERSION"));
       println!("api-version {}", gfs_types::API_VERSION);
