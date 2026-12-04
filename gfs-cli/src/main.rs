@@ -241,8 +241,18 @@ enum Command {
   /// Takes the path directly, so it runs from anywhere. Refuses a directory
   /// that is not a gfs workspace -- one with neither a live mount nor a
   /// `.git/gfs/mount.json` -- because what follows is a recursive delete.
-  /// Unpublished changes in the overlay go with it.
-  Remove { workspace: PathBuf },
+  ///
+  /// Also refuses, listing what it found, when the workspace holds work that
+  /// exists nowhere else: commits on a local branch or a detached HEAD that no
+  /// remote-tracking ref or tag reaches, a stash, or uncommitted changes. An
+  /// unmounted workspace's working tree cannot be read, so it is refused too;
+  /// `gfs remount` it first.
+  Remove {
+    workspace: PathBuf,
+    /// Delete it anyway, with whatever unsaved work it holds.
+    #[arg(long)]
+    force: bool,
+  },
 
   /// Mount again every workspace this machine had mounted, after a reboot or a
   /// stopped host.
@@ -1072,7 +1082,7 @@ fn do_remount(cli: &Cli, named: &[PathBuf], timeout_seconds: u64) -> Result<()> 
 }
 
 /// `gfs remove`: unmount if mounted, then delete the workspace directory.
-fn do_remove(workspace: &std::path::Path) -> Result<()> {
+fn do_remove(workspace: &std::path::Path, force: bool) -> Result<()> {
   use std::os::unix::fs::MetadataExt;
 
   use gfs_mount::registry::{self, Registry};
@@ -1084,18 +1094,23 @@ fn do_remove(workspace: &std::path::Path) -> Result<()> {
     .with_context(|| format!("{} cannot be made absolute", workspace.display()))?;
   let state_dir = gfs_mount::state::state_dir_for_workspace(&workspace);
 
-  if gfs_mount::control::is_live(&control_socket_of(&state_dir)) {
-    match call(&state_dir, &Request::Unmount)? {
-      Response::Unmounted => println!("unmounted {}", workspace.display()),
-      other => bail!("unexpected daemon response: {other:?}"),
-    }
-  } else if registry::recorded(&workspace).map_err(gfs)?.is_none() {
+  let live = gfs_mount::control::is_live(&control_socket_of(&state_dir));
+  if !live && registry::recorded(&workspace).map_err(gfs)?.is_none() {
     // `recorded` also detaches a mount whose host was killed, so a stale
     // FUSE mount is not what is deleted through below.
     bail!(
       "{} is not a gfs workspace (no live mount and no .git/gfs/mount.json); not deleting it",
       workspace.display()
     );
+  }
+  if !force {
+    refuse_unsaved_work(&workspace, live)?;
+  }
+  if live {
+    match call(&state_dir, &Request::Unmount)? {
+      Response::Unmounted => println!("unmounted {}", workspace.display()),
+      other => bail!("unexpected daemon response: {other:?}"),
+    }
   }
 
   // The last guard before a recursive delete: if anything is still mounted
@@ -1124,6 +1139,59 @@ fn do_remove(workspace: &std::path::Path) -> Result<()> {
     .with_context(|| format!("deleting {}", workspace.display()))?;
   println!("removed {}", workspace.display());
   Ok(())
+}
+
+/// `gfs remove`'s guard: fail, naming what would be lost, unless the workspace
+/// holds nothing that exists only here. Runs before the unmount, while the
+/// working tree can still be read.
+fn refuse_unsaved_work(workspace: &std::path::Path, mounted: bool) -> Result<()> {
+  const SHOWN: usize = 10;
+  let found = gfs_mount::unsaved::unsaved_work(workspace, mounted).map_err(|e| {
+    anyhow::anyhow!(
+      "cannot tell whether {} holds unsaved work, so not deleting it ({e}); \
+       pass --force to delete it anyway",
+      workspace.display()
+    )
+  })?;
+  if found.is_empty() {
+    return Ok(());
+  }
+  let mut lines = Vec::new();
+  for r in &found.unpushed {
+    let plural = if r.commits == 1 { "" } else { "s" };
+    let name = match r.name.strip_prefix("refs/heads/") {
+      Some(branch) => format!("branch {branch}"),
+      None => "detached HEAD".to_owned(),
+    };
+    lines.push(format!(
+      "  {name}: {} commit{plural} on no remote-tracking ref",
+      r.commits
+    ));
+  }
+  if found.stash {
+    lines.push("  a stash (git stash list)".to_owned());
+  }
+  match &found.changes {
+    None => lines.push(
+      "  uncommitted changes: unknown, the workspace is not mounted \
+       (gfs remount it to check)"
+        .to_owned(),
+    ),
+    Some(changes) if !changes.is_empty() => {
+      lines.push(format!("  {} uncommitted change(s):", changes.len()));
+      lines.extend(changes.iter().take(SHOWN).map(|c| format!("    {c}")));
+      if changes.len() > SHOWN {
+        lines.push(format!("    ... and {} more", changes.len() - SHOWN));
+      }
+    }
+    Some(_) => {}
+  }
+  bail!(
+    "{} holds work that exists nowhere else; not deleting it\n{}\n\
+     push or commit what you want to keep, or pass --force to delete it anyway",
+    workspace.display(),
+    lines.join("\n")
+  )
 }
 
 /// `gfs mount --overlay-quota`'s default for a server mount.
@@ -1705,8 +1773,8 @@ async fn main() -> Result<()> {
       }
     }
 
-    Command::Remove { workspace } => {
-      tokio::task::block_in_place(|| do_remove(workspace))?;
+    Command::Remove { workspace, force } => {
+      tokio::task::block_in_place(|| do_remove(workspace, *force))?;
     }
 
     Command::Daemon { command } => {

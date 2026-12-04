@@ -882,3 +882,52 @@ async fn the_operation_log_records_each_request_with_its_name_process_and_user()
     .expect("the start request itself");
   assert_eq!(control["pid"], pid);
 }
+
+/// `gfs remove`'s guard: a workspace reports exactly the work that would die
+/// with it -- uncommitted edits, then a commit no remote-tracking ref reaches --
+/// and nothing once that commit is pushed. Unmounted, its working tree cannot
+/// be read, so it never reports clean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workspace_reports_the_work_that_exists_only_in_it() {
+  use gfs_mount::unsaved::{unsaved_work, UnpushedRef};
+
+  let job = Job::local("basic", "main").await;
+  let ws = job.workspace.clone();
+  on_fs(move || {
+    let clean = unsaved_work(&ws, true).unwrap();
+    assert!(clean.is_empty(), "{clean:?}");
+
+    std::fs::write(ws.join("NOTES.md"), b"unsaved\n").unwrap();
+    let edited = unsaved_work(&ws, true).unwrap();
+    assert_eq!(edited.changes, Some(vec!["?? NOTES.md".to_owned()]));
+    assert!(edited.unpushed.is_empty(), "{edited:?}");
+
+    for args in [
+      &["switch", "-q", "-c", "feature"][..],
+      &["add", "-A"],
+      &["commit", "-q", "-m", "only here"],
+    ] {
+      let (ok, out) = git_in(&ws, args);
+      assert!(ok, "git {args:?}: {out}");
+    }
+    let committed = unsaved_work(&ws, true).unwrap();
+    assert_eq!(
+      committed.unpushed,
+      vec![UnpushedRef {
+        name: "refs/heads/feature".to_owned(),
+        commits: 1
+      }]
+    );
+    assert_eq!(committed.changes, Some(vec![]));
+
+    let unmounted = unsaved_work(&ws, false).unwrap();
+    assert_eq!(unmounted.changes, None);
+    assert!(!unmounted.is_empty());
+
+    let (ok, out) = git_in(&ws, &["push", "-q", "local", "feature"]);
+    assert!(ok, "{out}");
+    let pushed = unsaved_work(&ws, true).unwrap();
+    assert!(pushed.is_empty(), "{pushed:?}");
+  })
+  .await;
+}
