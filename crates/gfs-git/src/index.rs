@@ -246,6 +246,21 @@ const UNTR_LEAF_DIRS: usize = 1024;
 ///   walk, never an answer.
 pub fn with_workspace_caches(index: &[u8], caches: &WorkspaceCaches<'_>) -> Option<Vec<u8>> {
   const HASH: usize = 20;
+  let extensions = workspace_cache_extensions(index, caches)?;
+  let mut out = Vec::with_capacity(index.len() + extensions.len());
+  out.extend_from_slice(&index[..index.len() - HASH]);
+  out.extend_from_slice(&extensions);
+  let digest = Sha1::digest(&out);
+  out.extend_from_slice(&digest);
+  Some(out)
+}
+
+/// The two extensions [`with_workspace_caches`] adds, encoded (signature,
+/// length, body each), for a writer that appends them itself instead of
+/// copying the whole index to do it: [`write_v4`]. `None` for an index this
+/// module did not write.
+pub fn workspace_cache_extensions(index: &[u8], caches: &WorkspaceCaches<'_>) -> Option<Vec<u8>> {
+  const HASH: usize = 20;
   if index.len() < 12 + HASH || &index[..4] != b"DIRC" || index[4..8] != 2u32.to_be_bytes() {
     return None;
   }
@@ -378,15 +393,12 @@ pub fn with_workspace_caches(index: &[u8], caches: &WorkspaceCaches<'_>) -> Opti
   fsmn.extend_from_slice(&(dirty.len() as u32).to_be_bytes());
   fsmn.extend_from_slice(&dirty);
 
-  let mut out = Vec::with_capacity(index.len() + untr.len() + fsmn.len() + 16);
-  out.extend_from_slice(&index[..index.len() - HASH]);
+  let mut out = Vec::with_capacity(untr.len() + fsmn.len() + 16);
   for (signature, body) in [(b"UNTR", &untr), (b"FSMN", &fsmn)] {
     out.extend_from_slice(signature);
     out.extend_from_slice(&u32::try_from(body.len()).ok()?.to_be_bytes());
     out.extend_from_slice(body);
   }
-  let digest = Sha1::digest(&out);
-  out.extend_from_slice(&digest);
   Some(out)
 }
 
@@ -406,16 +418,74 @@ pub fn with_workspace_caches(index: &[u8], caches: &WorkspaceCaches<'_>) -> Opti
 /// gitstatusd v1.5.4). Extensions are copied unchanged: none of them depends
 /// on the path encoding.
 pub fn to_v4(index: &[u8]) -> Option<Vec<u8>> {
+  let mut out = Vec::with_capacity(index.len());
+  match write_v4(index, &[], &mut out) {
+    Ok(true) => Some(out),
+    _ => None,
+  }
+}
+
+/// [`to_v4`] into a writer, with `extensions` (encoded, as
+/// [`workspace_cache_extensions`] returns them) appended after the index's
+/// own: the seed writes a 200 MB index this way without holding a second
+/// and third copy of it. `Ok(false)`, with nothing written, for an index
+/// this module did not write.
+pub fn write_v4(
+  index: &[u8],
+  extensions: &[u8],
+  out: &mut impl std::io::Write,
+) -> std::io::Result<bool> {
+  const HASH: usize = 20;
+  // Every entry checked before a byte is written, so a refusal leaves the
+  // writer untouched for the caller's fallback.
+  let Some((count, entries_end)) = v4_entries_end(index) else {
+    return Ok(false);
+  };
+  out.write_all(b"DIRC")?;
+  out.write_all(&4u32.to_be_bytes())?;
+  out.write_all(&count.to_be_bytes())?;
+  let mut previous: &[u8] = &[];
+  let mut pos = 12;
+  let mut varint = Vec::with_capacity(10);
+  for _ in 0..count {
+    let fixed = &index[pos..pos + 62];
+    let flags = u16::from_be_bytes([fixed[60], fixed[61]]);
+    let rest = &index[pos + 62..];
+    let len = match (flags & 0xFFF) as usize {
+      0xFFF => rest.iter().position(|b| *b == 0).unwrap_or(0),
+      len => len,
+    };
+    let path = &rest[..len];
+    pos += (62 + len) / 8 * 8 + 8;
+
+    let common = previous
+      .iter()
+      .zip(path)
+      .take_while(|(a, b)| a == b)
+      .count();
+    out.write_all(fixed)?;
+    varint.clear();
+    encode_varint((previous.len() - common) as u64, &mut varint);
+    out.write_all(&varint)?;
+    out.write_all(&path[common..])?;
+    out.write_all(&[0])?;
+    previous = path;
+  }
+  debug_assert_eq!(pos, entries_end);
+  out.write_all(&index[entries_end..index.len() - HASH])?;
+  out.write_all(extensions)?;
+  out.write_all(&[0u8; HASH])?;
+  Ok(true)
+}
+
+/// The entry count and where the entries of a version 2 index this module
+/// wrote end; `None` for anything else.
+fn v4_entries_end(index: &[u8]) -> Option<(u32, usize)> {
   const HASH: usize = 20;
   if index.len() < 12 + HASH || &index[..4] != b"DIRC" || index[4..8] != 2u32.to_be_bytes() {
     return None;
   }
-  let count = u32::from_be_bytes(index[8..12].try_into().ok()?) as usize;
-  let mut out = Vec::with_capacity(index.len());
-  out.extend_from_slice(b"DIRC");
-  out.extend_from_slice(&4u32.to_be_bytes());
-  out.extend_from_slice(&index[8..12]);
-  let mut previous: &[u8] = &[];
+  let count = u32::from_be_bytes(index[8..12].try_into().ok()?);
   let mut pos = 12;
   for _ in 0..count {
     let fixed = index.get(pos..pos + 62)?;
@@ -428,23 +498,10 @@ pub fn to_v4(index: &[u8]) -> Option<Vec<u8>> {
       0xFFF => rest.iter().position(|b| *b == 0)?,
       len => len,
     };
-    let path = rest.get(..len)?;
+    rest.get(..len)?;
     pos += (62 + len) / 8 * 8 + 8;
-
-    let common = previous
-      .iter()
-      .zip(path)
-      .take_while(|(a, b)| a == b)
-      .count();
-    out.extend_from_slice(fixed);
-    encode_varint((previous.len() - common) as u64, &mut out);
-    out.extend_from_slice(&path[common..]);
-    out.push(0);
-    previous = path;
   }
-  out.extend_from_slice(index.get(pos..index.len() - HASH)?);
-  out.extend_from_slice(&[0u8; HASH]);
-  Some(out)
+  (pos <= index.len() - HASH).then_some((count, pos))
 }
 
 /// The first path whose staged state differs between two index files, `None`

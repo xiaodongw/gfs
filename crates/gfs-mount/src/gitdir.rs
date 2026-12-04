@@ -288,13 +288,28 @@ fn workspace_caches(
 /// racing (mount vs. repin cannot race, but belt and braces) never rename each
 /// other's half-written file.
 fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+  write_atomic_with(target, |out| std::io::Write::write_all(out, bytes))
+}
+
+/// [`write_atomic`] with the content produced into a buffered writer.
+fn write_atomic_with(
+  target: &std::path::Path,
+  write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
+) -> Result<(), std::io::Error> {
+  use std::io::Write as _;
   let mut temp = target.as_os_str().to_owned();
   temp.push(format!(".gfs-new.{}", std::process::id()));
   let temp = std::path::PathBuf::from(temp);
-  std::fs::write(&temp, bytes)?;
-  std::fs::rename(&temp, target).inspect_err(|_| {
-    let _ = std::fs::remove_file(&temp);
-  })
+  let written = std::fs::File::create(&temp).and_then(|file| {
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+    write(&mut out)?;
+    out.flush()
+  });
+  written
+    .and_then(|()| std::fs::rename(&temp, target))
+    .inspect_err(|_| {
+      let _ = std::fs::remove_file(&temp);
+    })
 }
 
 /// Create `rel` and its missing ancestors under `dir`, recording each one
@@ -572,15 +587,22 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<Vec<String>, gfs_types::error
   if let Some(index) = spec.index {
     // With the fsmonitor hook in place, the first `git status` can start
     // from the state it would otherwise spend a full walk building.
-    let seeded = match (fsmonitor.is_some(), spec.workspace) {
+    let caches = match (fsmonitor.is_some(), spec.workspace) {
       (true, Some(workspace)) => workspace_caches(dir, workspace, facts.generation, spec.instance_id)
-        .and_then(|caches| gfs_git::index::with_workspace_caches(index, &caches.borrow())),
+        .and_then(|caches| gfs_git::index::workspace_cache_extensions(index, &caches.borrow())),
       _ => None,
     };
-    let index = seeded.as_deref().unwrap_or(index);
-    let v4 = gfs_git::index::to_v4(index);
     // Atomic above all for the *index*: this is the file gitstatusd mmaps.
-    write_atomic(&dir.join("index"), v4.as_deref().unwrap_or(index)).map_err(|e| io("index", e))?;
+    // Written as it is encoded: universe's is 200 MB, and building the
+    // seeded copy and then its v4 copy held three of it at once -- the
+    // daemon's high-water mark, at every mount.
+    write_atomic_with(&dir.join("index"), |out| {
+      if !gfs_git::index::write_v4(index, caches.as_deref().unwrap_or_default(), out)? {
+        std::io::Write::write_all(out, index)?;
+      }
+      Ok(())
+    })
+    .map_err(|e| io("index", e))?;
     wrote.push("index".to_owned());
   }
 
