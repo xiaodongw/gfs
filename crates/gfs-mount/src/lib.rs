@@ -57,6 +57,7 @@ pub mod publish;
 pub mod registry;
 pub mod search;
 pub mod session;
+pub mod snapshot;
 pub mod source;
 pub mod state;
 pub mod trace;

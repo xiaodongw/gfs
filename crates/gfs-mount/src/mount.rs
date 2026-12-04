@@ -3173,8 +3173,10 @@ async fn resolve_local_pin(
   selector: &str,
   epoch: u64,
 ) -> Result<Resolved, GfsError> {
+  let started = std::time::Instant::now();
   let pin = local.pin(selector, &config.workspace).await?;
   let client: Arc<dyn SnapshotSource> = pin.source;
+  let pinned_at = started.elapsed();
 
   // Both best-effort, as on the remote path, and for the same reasons.
   let commit_meta = match client.get_commit().await {
@@ -3191,6 +3193,12 @@ async fn resolve_local_pin(
       None
     }
   };
+  tracing::info!(
+    pin_ms = pinned_at.as_millis() as u64,
+    facts_ms = (started.elapsed() - pinned_at).as_millis() as u64,
+    refs = refs.as_ref().map_or(0, Vec::len),
+    "resolved a local pin"
+  );
 
   let facts = GitDirFacts {
     repository_id: config.repository_id.clone(),

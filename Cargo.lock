@@ -633,6 +633,7 @@ dependencies = [
  "gfs-test",
  "gfs-types",
  "git2",
+ "libc",
  "serde",
  "sha1",
  "tempfile",

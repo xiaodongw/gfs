@@ -43,7 +43,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use gfs_git::repository::{AsyncRepository, DiffRequest, LogOptions, WalkEntry};
@@ -58,6 +58,7 @@ use gfs_types::{
   Timestamp, TreeEntryInfo, RESERVED_REF_PREFIX,
 };
 
+use crate::snapshot::{SnapshotCache, TreeSnapshot};
 use crate::source::{
   Blame, DiffQuery, DirectoryPage, LogQuery, MountBinding, RevDiff, SnapshotSource, TreePage,
 };
@@ -183,6 +184,20 @@ pub struct LocalRepository {
   reader: Arc<gfs_git::pack::ObjectStore>,
   blobs: Mutex<BlobMemory>,
   index_cache: IndexCache,
+  snapshot_cache: SnapshotCache,
+  /// Snapshots open in this process, by commit, so every workspace of one
+  /// commit shares one mapping.
+  snapshots: Mutex<HashMap<String, Weak<TreeSnapshot>>>,
+  /// Blobs being inflated, so a reader and the prefetch (or two readers)
+  /// asking for one at once inflate it once.
+  inflating: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<Vec<u8>>>>>>,
+  prefetch: Arc<Prefetch>,
+}
+
+impl Drop for LocalRepository {
+  fn drop(&mut self) {
+    self.prefetch.wake.notify_waiters();
+  }
 }
 
 impl std::fmt::Debug for LocalRepository {
@@ -226,6 +241,9 @@ impl LocalRepository {
     let index_cache = IndexCache {
       dir: cache_dir.join(repository_id.as_str()).join("indices"),
     };
+    let snapshot_cache = SnapshotCache {
+      dir: cache_dir.join(repository_id.as_str()).join("snapshots"),
+    };
 
     Ok(Arc::new(LocalRepository {
       clone,
@@ -235,6 +253,10 @@ impl LocalRepository {
       reader,
       blobs: Mutex::new(BlobMemory::new(BLOB_MEMORY_BYTES)),
       index_cache,
+      snapshot_cache,
+      snapshots: Mutex::new(HashMap::new()),
+      inflating: Mutex::new(HashMap::new()),
+      prefetch: Arc::new(Prefetch::default()),
     }))
   }
 
@@ -382,6 +404,7 @@ impl LocalRepository {
         snapshot_time: resolved.snapshot_time,
       },
       anchor,
+      snapshot: OnceLock::new(),
     });
     Ok(LocalPin {
       source,
@@ -429,19 +452,170 @@ impl LocalRepository {
     Ok(Arc::try_unwrap(index).unwrap_or_else(|shared| (*shared).clone()))
   }
 
+  /// The tree snapshot of a commit: open in this process already, cached on
+  /// disk, or built from `index` (the commit's) and cached. `None` when it
+  /// cannot be built, which leaves the workspace on libgit2's listings --
+  /// slower, never wrong.
+  pub async fn tree_snapshot(
+    &self,
+    commit: &ObjectId,
+    index: &Arc<Vec<u8>>,
+  ) -> Option<Arc<TreeSnapshot>> {
+    let commit_hex = commit.to_hex();
+    let open = |snapshots: &mut HashMap<String, Weak<TreeSnapshot>>| {
+      snapshots.retain(|_, weak| weak.strong_count() > 0);
+      snapshots.get(&commit_hex).and_then(Weak::upgrade)
+    };
+    if let Some(snapshot) = open(&mut self.snapshots.lock().expect("snapshots")) {
+      return Some(snapshot);
+    }
+    let started = Instant::now();
+    let cache = self.snapshot_cache.clone();
+    let reader = Arc::clone(&self.reader);
+    let index = Arc::clone(index);
+    let key = commit_hex.clone();
+    let built = tokio::task::spawn_blocking(move || {
+      if let Some(snapshot) = cache.get(&key) {
+        return Ok((snapshot, false));
+      }
+      let snapshot = cache.build(&key, &index, |oid| reader.read_blob(oid).ok().flatten())?;
+      Ok::<_, GfsError>((snapshot, true))
+    })
+    .await;
+    let snapshot = match built {
+      Ok(Ok((snapshot, built))) => {
+        tracing::info!(
+          commit = %commit_hex,
+          built,
+          dirs = snapshot.dir_count(),
+          entries = snapshot.entry_count(),
+          bytes = snapshot.len_bytes(),
+          ms = started.elapsed().as_millis() as u64,
+          "tree snapshot ready"
+        );
+        Arc::new(snapshot)
+      }
+      Ok(Err(e)) => {
+        tracing::warn!(commit = %commit_hex, "no tree snapshot, listing through libgit2: {e}");
+        return None;
+      }
+      Err(e) => {
+        tracing::warn!("the tree snapshot task failed: {e}");
+        return None;
+      }
+    };
+    let mut snapshots = self.snapshots.lock().expect("snapshots");
+    // Another workspace may have opened it meanwhile; share that one.
+    if let Some(snapshot) = open(&mut snapshots) {
+      return Some(snapshot);
+    }
+    snapshots.insert(commit_hex, Arc::downgrade(&snapshot));
+    Some(snapshot)
+  }
+
   /// A blob's bytes, inflated once and shared.
   async fn blob(&self, oid: &ObjectId) -> Result<Arc<Vec<u8>>, GfsError> {
+    self.blob_for(oid, false).await
+  }
+
+  /// [`LocalRepository::blob`], for a reader or (`ahead`) for the prefetch.
+  async fn blob_for(&self, oid: &ObjectId, ahead: bool) -> Result<Arc<Vec<u8>>, GfsError> {
     let key = oid.to_hex();
-    if let Some(bytes) = self.blobs.lock().expect("blob memory").get(&key) {
+    let held = {
+      let mut blobs = self.blobs.lock().expect("blob memory");
+      if ahead {
+        blobs.peek(&key).map(|bytes| (bytes, false))
+      } else {
+        blobs.get(&key)
+      }
+    };
+    if let Some((bytes, was_ahead)) = held {
+      if was_ahead {
+        self.prefetch.wake.notify_waiters();
+      }
       return Ok(bytes);
     }
-    let bytes = Arc::new(self.read_blob_uncached(oid).await?);
-    self
-      .blobs
-      .lock()
-      .expect("blob memory")
-      .insert(key, Arc::clone(&bytes));
-    Ok(bytes)
+    let cell = Arc::clone(
+      self
+        .inflating
+        .lock()
+        .expect("inflating blobs")
+        .entry(key.clone())
+        .or_default(),
+    );
+    let inflated = cell
+      .get_or_try_init(|| async {
+        let bytes = Arc::new(self.read_blob_uncached(oid).await?);
+        // Kept before the in-flight entry goes, so a later caller finds it
+        // in one place or the other.
+        self
+          .blobs
+          .lock()
+          .expect("blob memory")
+          .insert(key.clone(), Arc::clone(&bytes), ahead);
+        Ok::<_, GfsError>(bytes)
+      })
+      .await
+      .cloned();
+    let mut inflating = self.inflating.lock().expect("inflating blobs");
+    if inflating.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+      inflating.remove(&key);
+    }
+    drop(inflating);
+    if !ahead && inflated.is_ok() {
+      // A reader that waited on the prefetch's inflate reads it now.
+      if let Some((_, true)) = self.blobs.lock().expect("blob memory").get(&key) {
+        self.prefetch.wake.notify_waiters();
+      }
+    }
+    inflated
+  }
+
+  /// Queue a directory's blobs to inflate ahead of a reader. See [`Prefetch`].
+  pub fn prefetch(self: &Arc<Self>, blobs: Vec<ObjectId>) {
+    if blobs.is_empty() {
+      return;
+    }
+    {
+      let mut queue = self.prefetch.queue.lock().expect("prefetch queue");
+      queue.push(blobs.into());
+      if queue.len() > PREFETCH_DIRS {
+        queue.remove(0);
+      }
+    }
+    if !self
+      .prefetch
+      .started
+      .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+      for _ in 0..PREFETCH_WORKERS {
+        tokio::spawn(prefetch_worker(
+          Arc::downgrade(self),
+          Arc::clone(&self.prefetch),
+        ));
+      }
+    }
+    self.prefetch.wake.notify_waiters();
+  }
+
+  /// The next blob to inflate ahead, if the queue has one and the prefetch
+  /// is not already as far ahead as it may go.
+  fn next_prefetch(&self) -> Option<ObjectId> {
+    let blobs = self.blobs.lock().expect("blob memory");
+    if blobs.unread >= PREFETCH_AHEAD_BYTES {
+      return None;
+    }
+    let mut queue = self.prefetch.queue.lock().expect("prefetch queue");
+    while let Some(dir) = queue.last_mut() {
+      match dir.pop_front() {
+        Some(oid) if blobs.contains(&oid.to_hex()) => continue,
+        Some(oid) => return Some(oid),
+        None => {
+          queue.pop();
+        }
+      }
+    }
+    None
   }
 
   /// A blob inflated from the pack: by the lock-free reader on a blocking
@@ -589,6 +763,10 @@ pub struct LocalSource {
   binding: MountBinding,
   /// The ref holding the pinned commit reachable, deleted on release.
   anchor: String,
+  /// The pinned commit's tree, set when the mount first reads the commit's
+  /// index (before it serves anything); listings and entries of the pinned
+  /// commit come from it from then on.
+  snapshot: OnceLock<Arc<TreeSnapshot>>,
 }
 
 impl std::fmt::Debug for LocalSource {
@@ -612,6 +790,27 @@ fn page_after(token: Vec<u8>) -> Option<Vec<u8>> {
   (!token.is_empty()).then_some(token)
 }
 
+/// A snapshot listing's page token: `@` and the offset of the next entry in
+/// the directory. libgit2's tokens are names, which never start with `@`
+/// followed by digits only... but a name could, so the snapshot only accepts
+/// its own tokens on a listing it started -- an empty token -- or one that
+/// parses; anything else goes to libgit2, which wrote it.
+fn snapshot_offset(token: &[u8]) -> Option<usize> {
+  if token.is_empty() {
+    return Some(0);
+  }
+  std::str::from_utf8(token.strip_prefix(b"@")?).ok()?.parse().ok()
+}
+
+impl LocalSource {
+  /// The snapshot, when `commit` is the one it describes.
+  fn snapshot_of(&self, commit: &ObjectId) -> Option<&Arc<TreeSnapshot>> {
+    (*commit == self.binding.commit)
+      .then(|| self.snapshot.get())
+      .flatten()
+  }
+}
+
 #[async_trait::async_trait]
 impl SnapshotSource for LocalSource {
   fn binding(&self) -> &MountBinding {
@@ -626,12 +825,23 @@ impl SnapshotSource for LocalSource {
     true
   }
 
+  fn tree_snapshot(&self) -> Option<Arc<TreeSnapshot>> {
+    self.snapshot.get().cloned()
+  }
+
+  fn prefetch_blobs(&self, blobs: Vec<ObjectId>) {
+    self.repo.prefetch(blobs);
+  }
+
   async fn get_entry_at(
     &self,
     commit: &ObjectId,
     path: &BytePath,
     _want_blob_ticket: bool,
   ) -> Result<Option<TreeEntryInfo>, GfsError> {
+    if let Some(snapshot) = self.snapshot_of(commit) {
+      return Ok(snapshot.info_at(path));
+    }
     self.repo.repo.entry(commit.clone(), path.clone()).await
   }
 
@@ -648,6 +858,29 @@ impl SnapshotSource for LocalSource {
       limits::DEFAULT_DIRECTORY_PAGE_SIZE,
       limits::MAX_DIRECTORY_PAGE_SIZE,
     );
+    if let Some((snapshot, offset)) = self
+      .snapshot_of(commit)
+      .zip(snapshot_offset(&page_token))
+    {
+      let range = snapshot.directory_at(path)?;
+      let start = (range.start as usize + offset).min(range.end as usize);
+      let end = (start + limit).min(range.end as usize);
+      let entries = (start as u32..end as u32)
+        .map(|e| {
+          let entry = snapshot.entry(e);
+          entry.info(path.join(entry.name))
+        })
+        .collect();
+      let next_page_token = if end < range.end as usize {
+        format!("@{}", end - range.start as usize).into_bytes()
+      } else {
+        Vec::new()
+      };
+      return Ok(DirectoryPage {
+        entries,
+        next_page_token,
+      });
+    }
     let page = self
       .repo
       .repo
@@ -692,6 +925,9 @@ impl SnapshotSource for LocalSource {
     paths: &[BytePath],
     _want_blob_tickets: bool,
   ) -> Result<Vec<Option<TreeEntryInfo>>, GfsError> {
+    if let Some(snapshot) = self.snapshot.get() {
+      return Ok(paths.iter().map(|path| snapshot.info_at(path)).collect());
+    }
     let looked_up = self
       .repo
       .repo
@@ -727,10 +963,18 @@ impl SnapshotSource for LocalSource {
   }
 
   async fn commit_index(&self, commit: &ObjectId) -> Result<Vec<u8>, GfsError> {
-    self
+    let index = self
       .repo
       .cached_index(commit, self.binding.snapshot_time)
-      .await
+      .await?;
+    if *commit != self.binding.commit || self.snapshot.get().is_some() {
+      return Ok(index);
+    }
+    let index = Arc::new(index);
+    if let Some(snapshot) = self.repo.tree_snapshot(commit, &index).await {
+      let _ = self.snapshot.set(snapshot);
+    }
+    Ok(Arc::try_unwrap(index).unwrap_or_else(|shared| (*shared).clone()))
   }
 
   async fn get_commit_at(&self, commit: &ObjectId) -> Result<CommitMeta, GfsError> {
@@ -1051,12 +1295,45 @@ fn verify_index_sha1(index_bytes: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 
 /// A bounded LRU of inflated blobs, keyed by object id.
+/// One prefetch worker: inflate what the queue holds, then wait for more (or
+/// for the reader to catch up). Holds the repository weakly, so a clone no
+/// workspace uses any more is not kept open by its prefetch; dropping it
+/// wakes the workers, which then find it gone and end.
+async fn prefetch_worker(repo: Weak<LocalRepository>, prefetch: Arc<Prefetch>) {
+  loop {
+    let notified = prefetch.wake.notified();
+    tokio::pin!(notified);
+    // Registered before the queue is looked at, so a push or a read between
+    // the look and the wait still wakes this worker.
+    notified.as_mut().enable();
+    let Some(strong) = repo.upgrade() else {
+      return;
+    };
+    match strong.next_prefetch() {
+      Some(oid) => {
+        if let Err(e) = strong.blob_for(&oid, true).await {
+          tracing::debug!(oid = %oid.to_hex(), "prefetch inflate failed: {e}");
+        }
+      }
+      None => {
+        drop(strong);
+        notified.await;
+      }
+    }
+  }
+}
+
 struct BlobMemory {
   cap: u64,
   bytes: u64,
   tick: u64,
-  entries: HashMap<String, (u64, Arc<Vec<u8>>)>,
+  /// Each blob with its recency tick and whether it was inflated ahead of a
+  /// reader that has not asked for it yet.
+  entries: HashMap<String, (u64, Arc<Vec<u8>>, bool)>,
   order: BTreeMap<u64, String>,
+  /// Bytes inflated ahead and not yet read: what bounds how far ahead the
+  /// prefetch runs, so it never evicts what it inflated before it is used.
+  unread: u64,
 }
 
 impl BlobMemory {
@@ -1067,26 +1344,45 @@ impl BlobMemory {
       tick: 0,
       entries: HashMap::new(),
       order: BTreeMap::new(),
+      unread: 0,
     }
   }
 
-  fn get(&mut self, key: &str) -> Option<Arc<Vec<u8>>> {
-    let (tick, bytes) = self.entries.get_mut(key)?;
+  /// A blob, if held; a read of one inflated ahead counts it as read.
+  /// Returns whether it was, so the caller can let the prefetch go on.
+  fn get(&mut self, key: &str) -> Option<(Arc<Vec<u8>>, bool)> {
+    let (tick, bytes, unread) = self.entries.get_mut(key)?;
     self.order.remove(tick);
     self.tick += 1;
     *tick = self.tick;
     self.order.insert(self.tick, key.to_owned());
-    Some(Arc::clone(bytes))
+    let was_unread = std::mem::take(unread);
+    if was_unread {
+      self.unread -= bytes.len() as u64;
+    }
+    Some((Arc::clone(bytes), was_unread))
+  }
+
+  fn contains(&self, key: &str) -> bool {
+    self.entries.contains_key(key)
+  }
+
+  /// A blob, if held, without counting it as used.
+  fn peek(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+    self.entries.get(key).map(|(_, bytes, _)| Arc::clone(bytes))
   }
 
   fn remove(&mut self, key: &str) {
-    if let Some((tick, bytes)) = self.entries.remove(key) {
+    if let Some((tick, bytes, unread)) = self.entries.remove(key) {
       self.order.remove(&tick);
       self.bytes -= bytes.len() as u64;
+      if unread {
+        self.unread -= bytes.len() as u64;
+      }
     }
   }
 
-  fn insert(&mut self, key: String, bytes: Arc<Vec<u8>>) {
+  fn insert(&mut self, key: String, bytes: Arc<Vec<u8>>, unread: bool) {
     let size = bytes.len() as u64;
     if size > self.cap || self.entries.contains_key(&key) {
       return;
@@ -1095,16 +1391,54 @@ impl BlobMemory {
       let Some((_, oldest)) = self.order.pop_first() else {
         break;
       };
-      if let Some((_, evicted)) = self.entries.remove(&oldest) {
+      if let Some((_, evicted, was_unread)) = self.entries.remove(&oldest) {
         self.bytes -= evicted.len() as u64;
+        if was_unread {
+          self.unread -= evicted.len() as u64;
+        }
       }
     }
     self.tick += 1;
     self.order.insert(self.tick, key.clone());
-    self.entries.insert(key, (self.tick, bytes));
+    self.entries.insert(key, (self.tick, bytes, unread));
     self.bytes += size;
+    if unread {
+      self.unread += size;
+    }
   }
 }
+
+/// Blobs inflated ahead of a reader that walks the tree: directories queued
+/// most recent first, each one's files in listing order.
+///
+/// A whole-tree `grep` reads one file after another, and in local mode each
+/// read waited for its blob to be found and inflated -- out of a cold pack,
+/// a few random disk reads per delta chain -- on the reader's thread: 111 us
+/// a read over 1.9 M files of universe. The filesystem queues a directory
+/// here when a thread that has been reading what it lists lists another
+/// (see `Walkers` in `fs.rs`); workers inflate its files into the blob memory
+/// in parallel, so the reader finds them there. Most recent first, because a
+/// depth-first walk reads the directory it just listed before it returns to
+/// the rest of its parent; and never more than [`PREFETCH_AHEAD_BYTES`] ahead
+/// of what has been read, so what it inflates is not evicted before use.
+#[derive(Default)]
+struct Prefetch {
+  queue: Mutex<Vec<std::collections::VecDeque<ObjectId>>>,
+  wake: tokio::sync::Notify,
+  started: std::sync::atomic::AtomicBool,
+}
+
+/// Parallel inflates the prefetch runs at once.
+const PREFETCH_WORKERS: usize = 16;
+/// Directories queued at most; the oldest go first, being the least likely
+/// to be read next.
+const PREFETCH_DIRS: usize = 64;
+/// How far ahead of the reader the prefetch may run, in inflated bytes.
+const PREFETCH_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
+/// Files larger than this are left to their reader: one would take a large
+/// share of the window, and a reader of a big file pays its inflate once
+/// over many reads.
+pub const PREFETCH_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
@@ -1113,11 +1447,11 @@ mod tests {
   #[test]
   fn blob_memory_evicts_least_recently_used_first() {
     let mut memory = BlobMemory::new(10);
-    memory.insert("a".to_owned(), Arc::new(vec![0; 4]));
-    memory.insert("b".to_owned(), Arc::new(vec![0; 4]));
+    memory.insert("a".to_owned(), Arc::new(vec![0; 4]), false);
+    memory.insert("b".to_owned(), Arc::new(vec![0; 4]), false);
     assert!(memory.get("a").is_some());
     // 4 + 4 + 4 > 10: the least recently used, `b`, goes.
-    memory.insert("c".to_owned(), Arc::new(vec![0; 4]));
+    memory.insert("c".to_owned(), Arc::new(vec![0; 4]), false);
     assert!(memory.get("b").is_none());
     assert!(memory.get("a").is_some());
     assert!(memory.get("c").is_some());
@@ -1127,7 +1461,7 @@ mod tests {
   #[test]
   fn a_blob_larger_than_the_memory_is_not_kept() {
     let mut memory = BlobMemory::new(10);
-    memory.insert("big".to_owned(), Arc::new(vec![0; 11]));
+    memory.insert("big".to_owned(), Arc::new(vec![0; 11]), false);
     assert!(memory.get("big").is_none());
     assert_eq!(memory.bytes, 0);
   }

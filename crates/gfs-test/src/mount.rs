@@ -469,6 +469,11 @@ impl std::fmt::Debug for Job {
 }
 
 impl Job {
+  /// The host cache directory this job's mount was given.
+  pub fn cache_dir(&self) -> &Path {
+    self._cache.path()
+  }
+
   pub async fn start(backend: &Backend, revision: &str) -> Job {
     Job::with_overlay(backend, revision, gfs_overlay::OverlayConfig::default()).await
   }

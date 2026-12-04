@@ -12,6 +12,7 @@ sha1 = { workspace = true }
 gfs-types = { workspace = true }
 flate2 = { workspace = true, features = ["zlib-rs"] }
 tracing = { workspace = true }
+libc = { workspace = true }
 
 # Declared in M1.1a, used in M1.3. The dependency lands with the workspace rather
 # than with the code that calls it because ADR 0001's licensing assertion is only

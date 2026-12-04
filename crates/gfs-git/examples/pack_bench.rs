@@ -46,6 +46,11 @@ fn main() {
     }
   });
   let secs = started.elapsed().as_secs_f64();
+  let io = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+  let field = |name: &str| io.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_owned()).unwrap_or_default();
+  let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+  let majflt = stat.rsplit(')').next().unwrap_or("").split_whitespace().nth(9).unwrap_or("?").to_owned();
+  eprintln!("io: read_bytes={} syscr={} majflt={}", field("read_bytes:"), field("syscr:"), majflt);
   println!(
     "{} blobs, {} threads{}: {:.2} s, {:.0} blobs/s, {:.0} MB/s, {} missing",
     ids.len(), threads, if use_git2 { " (libgit2)" } else { "" }, secs,

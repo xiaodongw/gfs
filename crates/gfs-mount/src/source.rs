@@ -133,6 +133,19 @@ pub trait SnapshotSource: Send + Sync + std::fmt::Debug {
     false
   }
 
+  /// The pinned commit's whole tree, when this source has it on this
+  /// machine: the filesystem then answers listings and lookups from it
+  /// directly instead of through [`SnapshotSource::list_directory`] and its
+  /// listing cache. Local mode, once the mount has read the commit's index.
+  fn tree_snapshot(&self) -> Option<std::sync::Arc<crate::snapshot::TreeSnapshot>> {
+    None
+  }
+
+  /// Start reading blobs a reader is about to ask for, into whatever memory
+  /// [`SnapshotSource::read_blob_shared`] answers from. A hint: a source with
+  /// nothing to gain ignores it.
+  fn prefetch_blobs(&self, _blobs: Vec<ObjectId>) {}
+
   /// The credential to record in `mount.json`, if the source holds one.
   fn capability_for_persistence(&self) -> String {
     String::new()

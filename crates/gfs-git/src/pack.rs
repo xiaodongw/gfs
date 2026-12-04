@@ -103,7 +103,61 @@ struct Pack {
   data_len: u64,
   count: u32,
   fanout: Box<[u32; 256]>,
+  /// Read-around windows recently asked of the kernel (index + 1; 0 empty),
+  /// direct-mapped, so a run of objects in one window asks once.
+  advised: [std::sync::atomic::AtomicU64; ADVISED_SLOTS],
 }
+
+/// Bytes around an entry asked of the kernel before it is read. See
+/// [`Pack::read_around`].
+fn read_around_bytes() -> u64 {
+  static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+  *BYTES.get_or_init(|| {
+    std::env::var("GFS_PACK_READAROUND_KB")
+      .ok()
+      .and_then(|kb| kb.parse::<u64>().ok())
+      .map_or(READ_AROUND_BYTES, |kb| kb * 1024)
+  })
+}
+
+const READ_AROUND_BYTES: u64 = 128 * 1024;
+
+/// Have the kernel read a whole pack index into the page cache, in the
+/// background.
+///
+/// Every object lookup probes the index at a place its id alone decides, so
+/// a cold index costs a disk read or two per object, on the reader's thread,
+/// until most of it has been read anyway: universe's indexes are 1.1 GB, and
+/// a walk of 1.9 M blobs reads nearly every page of them, 4 KiB at a time.
+/// Read up front, they arrive in about a second of sequential I/O while the
+/// mount is still starting. Page cache, not daemon memory: the kernel drops
+/// it under pressure like any other file pages. `GFS_PACK_WARM_INDEX=0`
+/// turns it off.
+fn warm_index(index: &File) {
+  static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+  if *OFF.get_or_init(|| std::env::var("GFS_PACK_WARM_INDEX").is_ok_and(|v| v == "0")) {
+    return;
+  }
+  let Ok(index) = index.try_clone() else {
+    return;
+  };
+  // Read, not `POSIX_FADV_WILLNEED`: the kernel caps one such request at a
+  // readahead window (128 KiB here), so asking for the whole file reads its
+  // first window. A sequential read gets the kernel's full readahead.
+  let _ = std::thread::Builder::new()
+    .name("gfs-idx-warm".to_owned())
+    .spawn(move || {
+      let mut buf = vec![0u8; 1 << 20];
+      let mut at = 0u64;
+      while let Ok(n) = index.read_at(&mut buf, at) {
+        if n == 0 {
+          break;
+        }
+        at += n as u64;
+      }
+    });
+}
+const ADVISED_SLOTS: usize = 64;
 
 impl std::fmt::Debug for Pack {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -141,6 +195,7 @@ impl Pack {
     if &magic != b"PACK" {
       return Err(io::Error::new(io::ErrorKind::InvalidData, "not a pack"));
     }
+    warm_index(&index);
     Ok(Pack {
       id,
       path: pack_path,
@@ -149,7 +204,51 @@ impl Pack {
       data_len,
       count: fanout[255],
       fanout,
+      advised: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
     })
+  }
+
+  /// Ask the kernel for the aligned window around `offset` before reading
+  /// there.
+  ///
+  /// A small `pread` at a random offset reads exactly its pages: the
+  /// kernel's readahead leaves random reads alone. A fault in a mapping
+  /// reads 128 KiB around itself instead, which is what made libgit2 (which
+  /// maps packs) the faster reader of a cold pack for a tree walk: `git
+  /// pack-objects` stores the blobs of nearby paths near each other, so the
+  /// next file's blob usually arrived with this one's. Asking for the same
+  /// window up front gets the same effect without a mapping in the
+  /// daemon's address space. The request is asynchronous and cheap when the
+  /// window is already cached; a run of objects in one window asks once.
+  fn read_around(&self, offset: u64) {
+    use std::os::fd::AsRawFd;
+    let bytes = read_around_bytes();
+    if bytes == 0 {
+      return;
+    }
+    let window = offset / bytes;
+    let slot = &self.advised[window as usize % ADVISED_SLOTS];
+    if slot.swap(window + 1, std::sync::atomic::Ordering::Relaxed) == window + 1 {
+      return;
+    }
+    let (Ok(start), Ok(len)) = (
+      libc::off_t::try_from(window * bytes),
+      libc::off_t::try_from(bytes),
+    ) else {
+      return;
+    };
+    // SAFETY: `posix_fadvise` reads no memory of ours; the descriptor is
+    // this pack's, open for as long as `self` is. A failure only means no
+    // read-around, so its result is ignored.
+    #[allow(unsafe_code)]
+    unsafe {
+      libc::posix_fadvise(
+        self.data.as_raw_fd(),
+        start,
+        len,
+        libc::POSIX_FADV_WILLNEED,
+      );
+    }
   }
 
   const SHA_TABLE: u64 = 8 + 256 * 4;
@@ -247,6 +346,7 @@ impl Pack {
     if want == 0 {
       return Err(corrupt("an entry offset past the end of the pack"));
     }
+    self.read_around(offset);
     self.data.read_exact_at(&mut buf[..want], offset)?;
     let buf = &buf[..want];
     let mut i = 0;

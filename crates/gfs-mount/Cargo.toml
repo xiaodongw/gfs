@@ -40,6 +40,7 @@ anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+memmap2 = { workspace = true }
 
 [dev-dependencies]
 # `gfs-test` carries the mount harness, and the harness needs a real server to
@@ -50,7 +51,6 @@ gfs-test = { workspace = true }
 gfs-service = { workspace = true }
 axum = { workspace = true }
 tempfile = { workspace = true }
-memmap2 = { workspace = true }
 tokio-stream = { workspace = true }
 
 [lints]

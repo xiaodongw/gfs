@@ -456,6 +456,119 @@ struct DirState {
   git_pending: Option<Vec<u8>>,
 }
 
+/// Threads that read the files of the directories they list -- `grep -r`,
+/// `rg`, a content indexer -- told apart from those that only list (`find`,
+/// a build tool's file-system watcher) or only read (a compiler), so that a
+/// walker's next directory can have its files inflated before it asks
+/// ([`SnapshotSource::prefetch_blobs`]) and nobody else's does.
+///
+/// Per thread, because FUSE reports the calling thread: a walker is one that
+/// read a base file in at least [`WALKER_READ_DIRS`] of the last
+/// [`WALKER_DIRS`] directories it listed. Forgotten after
+/// [`WALKER_IDLE`] without a listing.
+#[derive(Default)]
+struct Walkers {
+  by_thread: HashMap<u32, Walker>,
+}
+
+struct Walker {
+  /// Recently listed directories (path hashes), with whether a file in each
+  /// was read since.
+  listed: std::collections::VecDeque<(u64, bool)>,
+  last: std::time::Instant,
+}
+
+const WALKER_DIRS: usize = 8;
+const WALKER_READ_DIRS: usize = 2;
+const WALKER_IDLE: Duration = Duration::from_secs(30);
+const WALKER_THREADS: usize = 1024;
+
+impl Walkers {
+  /// Note a listing; returns whether the thread is a walker.
+  fn listed(&mut self, thread: u32, dir: u64) -> bool {
+    let now = std::time::Instant::now();
+    if self.by_thread.len() >= WALKER_THREADS {
+      self
+        .by_thread
+        .retain(|_, w| now.duration_since(w.last) < WALKER_IDLE);
+    }
+    let walker = self.by_thread.entry(thread).or_insert_with(|| Walker {
+      listed: std::collections::VecDeque::new(),
+      last: now,
+    });
+    if now.duration_since(walker.last) >= WALKER_IDLE {
+      walker.listed.clear();
+    }
+    walker.last = now;
+    let walking = walker.listed.iter().filter(|(_, read)| *read).count() >= WALKER_READ_DIRS;
+    if walker.listed.back().map(|(d, _)| *d) != Some(dir) {
+      walker.listed.push_back((dir, false));
+      if walker.listed.len() > WALKER_DIRS {
+        walker.listed.pop_front();
+      }
+    }
+    walking
+  }
+
+  /// Note a base file read in `dir`.
+  fn read(&mut self, thread: u32, dir: u64) {
+    if let Some(walker) = self.by_thread.get_mut(&thread) {
+      for (listed, read) in walker.listed.iter_mut() {
+        if *listed == dir {
+          *read = true;
+        }
+      }
+    }
+  }
+}
+
+/// Filled listing states of recently read directories, by inode.
+///
+/// Under zero-message opendir the kernel sends no `opendir`, so there is no
+/// handle to keep a listing's state behind, and every `readdir` call -- one
+/// per page of a big directory, plus the empty one that ends every listing
+/// -- rebuilt it: the base listing copied, the overlay consulted, a cookie
+/// hashed and sorted per child. Kept here instead, under a key that changes
+/// whenever what the state was built from may have: the pin (a re-pin swaps
+/// [`Pinned`]) and the overlay's commit sequence. Only states of base
+/// children alone are kept -- an overlay row carries a size and times that
+/// move with writes the sequence does not count -- and only merged-view
+/// directories: the passthrough trees change behind the kernel's back.
+#[derive(Default)]
+struct ListingStates {
+  states: HashMap<u64, (ListingKey, Arc<tokio::sync::Mutex<DirState>>)>,
+  order: std::collections::VecDeque<u64>,
+}
+
+/// What a kept listing state was built from: the pin's generation and the
+/// overlay's sequence.
+type ListingKey = (u64, u64);
+
+/// Directories whose listing state is kept. A walk reads each directory to
+/// the end before moving on, so a handful would do; this covers the
+/// parallel walkers of a build.
+const LISTING_STATES: usize = 256;
+
+impl ListingStates {
+  fn get(&self, ino: u64, key: ListingKey) -> Option<Arc<tokio::sync::Mutex<DirState>>> {
+    match self.states.get(&ino) {
+      Some((kept, state)) if *kept == key => Some(Arc::clone(state)),
+      _ => None,
+    }
+  }
+
+  fn insert(&mut self, ino: u64, key: ListingKey, state: Arc<tokio::sync::Mutex<DirState>>) {
+    if self.states.insert(ino, (key, state)).is_none() {
+      self.order.push_back(ino);
+    }
+    while self.order.len() > LISTING_STATES {
+      if let Some(old) = self.order.pop_front() {
+        self.states.remove(&old);
+      }
+    }
+  }
+}
+
 #[derive(Debug)]
 enum FileState {
   /// A cached base blob, opened once and read with `pread`.
@@ -977,6 +1090,13 @@ pub struct Pinned {
   /// Access-pattern detectors and the subtree fetches they started, for the
   /// same generation and for the same reason.
   pub(crate) prefetch: crate::prefetch::Prefetcher,
+  /// Unique to this pin in the process, so state derived from it can tell.
+  pub(crate) generation: u64,
+}
+
+fn next_pin_generation() -> u64 {
+  static NEXT: AtomicU64 = AtomicU64::new(1);
+  NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The filesystem. Shared behind an `Arc` so a callback can hand it to a worker.
@@ -993,6 +1113,10 @@ pub struct Gfs {
   owner: Ownership,
   inodes: gfs_types::latency::TimedMutex<InodeTable>,
   dirs: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<DirState>>>>,
+  /// Listing states of recently read directories, for `readdir` without a
+  /// handle (zero-message opendir). See [`ListingStates`].
+  listing_states: Mutex<ListingStates>,
+  walkers: Mutex<Walkers>,
   files: Mutex<HashMap<u64, Arc<FileState>>>,
   next_handle: AtomicU64,
   /// Every name the merged view answered as absent since the last re-pin:
@@ -1067,6 +1191,7 @@ impl Gfs {
           config.listing_cache_entries,
         ),
         prefetch: crate::prefetch::Prefetcher::new(config.walk_prefetch_threshold),
+        generation: next_pin_generation(),
       })),
       git,
       cache,
@@ -1074,6 +1199,8 @@ impl Gfs {
       owner: Ownership::current(),
       inodes: gfs_types::latency::TimedMutex::new(inodes),
       dirs: Mutex::new(HashMap::new()),
+      listing_states: Mutex::new(ListingStates::default()),
+      walkers: Mutex::new(Walkers::default()),
       files: Mutex::new(HashMap::new()),
       next_handle: AtomicU64::new(1),
       negatives: Mutex::new(NegativeNames::default()),
@@ -1473,6 +1600,46 @@ impl Gfs {
     Arc::clone(&self.pinned.read().expect("pinned commit"))
   }
 
+  /// A thread started listing a directory: if it is a walker (see
+  /// [`Walkers`]), its base files are what it reads next.
+  fn note_listing(&self, thread: u32, state: &DirState) {
+    let client = self.client();
+    if !client.serves_blobs_in_memory() {
+      return;
+    }
+    let dir = entry_hash_base(state.path.as_bytes());
+    if !self.walkers.lock().expect("walkers").listed(thread, dir) {
+      return;
+    }
+    let blobs: Vec<ObjectId> = state
+      .children
+      .iter()
+      .filter_map(|child| match child {
+        Child::Base(entry)
+          if matches!(entry.kind, EntryKind::Regular | EntryKind::Executable)
+            && entry.size <= crate::local::PREFETCH_MAX_FILE_BYTES =>
+        {
+          Some(entry.oid.clone())
+        }
+        _ => None,
+      })
+      .collect();
+    if blobs.is_empty() {
+      return;
+    }
+    self.bump(|s| {
+      s.content_prefetches += 1;
+      s.prefetched_blobs += blobs.len() as u64;
+    });
+    client.prefetch_blobs(blobs);
+  }
+
+  /// What a kept listing state must have been built from to be current.
+  fn listing_key(&self) -> ListingKey {
+    let pinned = self.pinned();
+    (pinned.generation, pinned.overlay.sequence())
+  }
+
   /// Look at a different commit, without ending the mount.
   ///
   /// This is `gfs switch`, and the shape is the one `git switch` has: the
@@ -1506,6 +1673,7 @@ impl Gfs {
         self.config.listing_cache_entries,
       ),
       prefetch: crate::prefetch::Prefetcher::new(self.config.walk_prefetch_threshold),
+      generation: next_pin_generation(),
     };
     // The inode table first, and under both locks, so no lookup can resolve
     // against the new commit and then be recorded against the old root.
@@ -1766,6 +1934,12 @@ impl Gfs {
       self.bump(|s| s.listing_hits += 1);
       return Ok(listing);
     }
+    // The whole tree is on hand: a miss costs a copy out of it, nothing more.
+    if let Some(snapshot) = pinned.client.tree_snapshot() {
+      let listing = Arc::new(Listing::new(snapshot.list(dir)?));
+      pinned.listings.insert(dir, Arc::clone(&listing));
+      return Ok(listing);
+    }
 
     // A recursive fetch may already be on its way to this directory. Waiting for
     // it is the whole point: the walk that missed here will ask for thousands
@@ -1816,6 +1990,9 @@ impl Gfs {
   /// answered without the server.
   async fn base_node(&self, path: &BytePath) -> Result<Option<TreeEntryInfo>, GfsError> {
     path.validate()?;
+    if let Some(snapshot) = self.pinned().client.tree_snapshot() {
+      return Ok(snapshot.info_at(path));
+    }
     let Some(name) = path.file_name().map(<[u8]>::to_vec) else {
       // The root has no parent listing; its entry came with the pin.
       return self.base_entry(path, false).await;
@@ -2121,29 +2298,38 @@ impl Gfs {
       state.cookies = cookies;
     }
     if !state.complete {
-      let mut base_names = HashSet::new();
-      if !self.pinned().overlay.masks_base(&state.path) {
+      // The overlay's rows directly under this directory, present or
+      // whiteout, in one query. With the base not masked here, no ancestor
+      // hides or shadows anything, so a base child's fate is exactly its own
+      // row: present replaces it, a whiteout hides it, none keeps it -- what
+      // `Overlay::resolve` would say per child, without walking every
+      // child's ancestors under the overlay lock.
+      let overlay = Arc::clone(&self.pinned().overlay);
+      let mut rows: HashMap<Vec<u8>, OverlayEntry> = overlay
+        .children(&state.path)
+        .into_iter()
+        .map(|row| (row.name(), row))
+        .collect();
+      if !overlay.masks_base(&state.path) {
         let listing = self.base_listing(&state.path).await?;
+        state.children.reserve(listing.entries().len());
         for entry in listing.entries() {
-          let name = entry.path.file_name().unwrap_or_default().to_vec();
-          base_names.insert(name.clone());
-          match self.pinned().overlay.resolve(&state.path.join(&name)) {
-            Resolution::Absent => {}
-            Resolution::Overlay(row) => state.children.push(Child::Overlay(row)),
-            Resolution::Base => state.children.push(Child::Base(entry.clone())),
+          let name = entry.path.file_name().unwrap_or_default();
+          match rows.remove(name) {
+            None => state.children.push(Child::Base(entry.clone())),
+            Some(row) if row.present => state.children.push(Child::Overlay(Box::new(row))),
+            Some(_) => {}
           }
         }
       }
       // Anything the overlay holds that the base never named, appended after
       // the base children. Always last, so a child's offset cannot move
       // between two `readdir` calls on one handle.
-      for entry in self
-        .pinned()
-        .overlay
-        .extra_children(&state.path, &base_names)
-      {
-        state.children.push(Child::Overlay(Box::new(entry)));
-      }
+      let mut extra: Vec<OverlayEntry> = rows.into_values().filter(|row| row.present).collect();
+      extra.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+      state
+        .children
+        .extend(extra.into_iter().map(|row| Child::Overlay(Box::new(row))));
       state.complete = true;
       // Compute and sort by stable cookies for readdir offsets, handling collisions.
       let children = std::mem::take(&mut state.children);
@@ -2205,10 +2391,21 @@ impl Gfs {
   /// overlay and `.git` files through [`Gfs::content_descriptor`] and
   /// [`Gfs::git_descriptor`]. The record is the inode's, not the path's: an
   /// unlinked or renamed-over file keeps reading the content it had.
-  async fn read_unopened(&self, ino: u64, offset: u64, size: u32, reply: fuser::ReplyData) {
+  async fn read_unopened(
+    &self,
+    ino: u64,
+    offset: u64,
+    size: u32,
+    thread: u32,
+    reply: fuser::ReplyData,
+  ) {
     let Some(record) = self.record(ino) else {
       return reply.error(Errno::ESTALE);
     };
+    if offset == 0 && matches!(record.node, Node::Base(_)) {
+      let dir = entry_hash_base(parent_of(&record.path).as_bytes());
+      self.walkers.lock().expect("walkers").read(thread, dir);
+    }
     let range = |len: usize| {
       let start = (offset as usize).min(len);
       let end = start.saturating_add(size as usize).min(len);
@@ -3908,9 +4105,10 @@ impl Filesystem for GfsFilesystem {
     let state = fs.files.lock().expect("file handles").get(&fh.0).cloned();
     let Some(state) = state else {
       if fs.zero_message_open() && fh.0 == 0 {
+        let thread = req.pid();
         return self.spawn(async move {
           let _span = span;
-          fs.read_unopened(ino.0, offset, size, reply).await
+          fs.read_unopened(ino.0, offset, size, thread, reply).await
         });
       }
       return reply.error(Errno::EBADF);
@@ -4413,15 +4611,34 @@ impl Filesystem for GfsFilesystem {
   ) {
     let span = self.span(Op::Readdir, req, ino);
     let fs = Arc::clone(&self.fs);
+    let mut keep = None;
+    let thread = req.pid();
     let state = if fs.zero_message_dirs() && fh.0 == 0 {
       // Under zero-message opendir the kernel never sent `opendir`, so the
-      // directory state is built from the inode now.
-      let Some(record) = fs.record(ino.0) else {
-        return reply.error(Errno::ESTALE);
-      };
-      match fs.dir_state(&record) {
-        Ok(state) => Arc::new(tokio::sync::Mutex::new(state)),
-        Err(errno) => return reply.error(errno),
+      // directory state is the one kept from this listing's earlier calls,
+      // or built from the inode now.
+      let key = fs.listing_key();
+      let kept = fs
+        .listing_states
+        .lock()
+        .expect("listing states")
+        .get(ino.0, key);
+      match kept {
+        Some(state) => state,
+        None => {
+          let Some(record) = fs.record(ino.0) else {
+            return reply.error(Errno::ESTALE);
+          };
+          match fs.dir_state(&record) {
+            Ok(state) => {
+              if matches!(record.node, Node::Base(_) | Node::Overlay(_)) {
+                keep = Some(key);
+              }
+              Arc::new(tokio::sync::Mutex::new(state))
+            }
+            Err(errno) => return reply.error(errno),
+          }
+        }
       }
     } else {
       let state = fs.dirs.lock().expect("dir handles").get(&fh.0).cloned();
@@ -4432,7 +4649,8 @@ impl Filesystem for GfsFilesystem {
     };
     self.spawn(async move {
       let _span = span;
-      let mut state = state.lock().await;
+      let state_arc = state;
+      let mut state = state_arc.lock().await;
       let mut cookie = offset;
       loop {
         // Two synthetic entries first. Not optional: `find`, `rm -r`, and any
@@ -4455,6 +4673,17 @@ impl Filesystem for GfsFilesystem {
         if let Err(e) = fs.fill_directory(&mut state).await {
           fs.bump(|s| s.errors += 1);
           return reply.error(errno_of(&e));
+        }
+        if let Some(key) = keep.take() {
+          if state.children.iter().all(|c| matches!(c, Child::Base(_))) {
+            fs.listing_states
+              .lock()
+              .expect("listing states")
+              .insert(ino.0, key, Arc::clone(&state_arc));
+          }
+        }
+        if offset == 0 && cookie == 2 {
+          fs.note_listing(thread, &state);
         }
         // Find the first child whose cookie is greater than the current offset.
         // Use partition_point for O(log n) lookup, then iterate sequentially.

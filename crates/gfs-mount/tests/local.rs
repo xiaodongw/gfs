@@ -196,6 +196,61 @@ async fn a_local_mount_presents_the_clone_commit_without_a_server() {
   assert!(anchors.trim().is_empty(), "anchors linger: {anchors}");
 }
 
+/// Every tree shape the fixtures hold -- symlinks of every kind, a gitlink,
+/// non-UTF-8 names, a 5000-entry directory, 40 levels of nesting, empty and
+/// large blobs -- served from the commit's tree snapshot, which the mount
+/// builds from the index and caches beside it, matches real Git.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_mount_serves_every_tree_shape_from_its_tree_snapshot() {
+  for fixture in ["modes", "bytes", "bigdir", "deep", "content"] {
+    let clone_dir = tempfile::tempdir().unwrap();
+    let clone = clone_dir.path().join("clone");
+    Job::clone_fixture(fixture, &clone);
+    let job = Job::local_from(&clone, "HEAD", tempfile::tempdir().unwrap()).await;
+
+    let head = git_in(&clone, &["rev-parse", "HEAD"]).1.trim().to_owned();
+    let snapshots: Vec<_> = walkdir(job.cache_dir())
+      .into_iter()
+      .filter(|p| p.extension().is_some_and(|x| x == "snap"))
+      .collect();
+    assert_eq!(
+      snapshots
+        .iter()
+        .map(|p| p.file_stem().unwrap().to_str().unwrap().to_owned())
+        .collect::<Vec<_>>(),
+      vec![head],
+      "{fixture}: one snapshot, of the pinned commit"
+    );
+
+    let oracle = tempfile::tempdir().unwrap();
+    materialize_raw(&clone, "HEAD", oracle.path()).unwrap();
+    let expected = snapshot_tree(oracle.path()).unwrap();
+    let actual = on_fs({
+      let ws = job.workspace.clone();
+      move || snapshot_tree(&ws).unwrap()
+    })
+    .await;
+    let differences = diff_trees(&expected, &actual);
+    assert!(differences.is_empty(), "{fixture}: {differences:?}");
+  }
+}
+
+fn walkdir(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+  let mut out = Vec::new();
+  let mut stack = vec![root.to_path_buf()];
+  while let Some(dir) = stack.pop() {
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+      let path = entry.path();
+      if path.is_dir() {
+        stack.push(path);
+      } else {
+        out.push(path);
+      }
+    }
+  }
+  out
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_mount_reads_history_and_blame_from_the_clone() {
   let job = Job::local("basic", "main").await;
