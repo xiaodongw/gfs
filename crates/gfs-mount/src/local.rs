@@ -457,12 +457,13 @@ impl LocalRepository {
 
   /// The tree snapshot of a commit: open in this process already, cached on
   /// disk, or built from `index` (the commit's) and cached. `None` when it
-  /// cannot be built, which leaves the workspace on libgit2's listings --
-  /// slower, never wrong.
+  /// is not there and there is no `index` to build it from, or when it cannot
+  /// be built, which leaves the workspace on libgit2's listings -- slower,
+  /// never wrong.
   pub async fn tree_snapshot(
     &self,
     commit: &ObjectId,
-    index: &Arc<Vec<u8>>,
+    index: Option<&Arc<Vec<u8>>>,
   ) -> Option<Arc<TreeSnapshot>> {
     let commit_hex = commit.to_hex();
     let open = |snapshots: &mut HashMap<String, Weak<TreeSnapshot>>| {
@@ -475,18 +476,22 @@ impl LocalRepository {
     let started = Instant::now();
     let cache = self.snapshot_cache.clone();
     let reader = Arc::clone(&self.reader);
-    let index = Arc::clone(index);
+    let index = index.map(Arc::clone);
     let key = commit_hex.clone();
     let built = tokio::task::spawn_blocking(move || {
       if let Some(snapshot) = cache.get(&key) {
-        return Ok((snapshot, false));
+        return Ok(Some((snapshot, false)));
       }
+      let Some(index) = index else {
+        return Ok(None);
+      };
       let snapshot = cache.build(&key, &index, |oid| reader.read_blob(oid).ok().flatten())?;
-      Ok::<_, GfsError>((snapshot, true))
+      Ok::<_, GfsError>(Some((snapshot, true)))
     })
     .await;
     let snapshot = match built {
-      Ok(Ok((snapshot, built))) => {
+      Ok(Ok(None)) => return None,
+      Ok(Ok(Some((snapshot, built)))) => {
         tracing::info!(
           commit = %commit_hex,
           built,
@@ -974,10 +979,27 @@ impl SnapshotSource for LocalSource {
       return Ok(index);
     }
     let index = Arc::new(index);
-    if let Some(snapshot) = self.repo.tree_snapshot(commit, &index).await {
+    if let Some(snapshot) = self.repo.tree_snapshot(commit, Some(&index)).await {
       let _ = self.snapshot.set(snapshot);
     }
     Ok(Arc::try_unwrap(index).unwrap_or_else(|shared| (*shared).clone()))
+  }
+
+  async fn load_tree_snapshot(&self) {
+    if self.snapshot.get().is_some() {
+      return;
+    }
+    let commit = &self.binding.commit;
+    let mut snapshot = self.repo.tree_snapshot(commit, None).await;
+    if snapshot.is_none() {
+      match self.repo.cached_index(commit, self.binding.snapshot_time).await {
+        Ok(index) => snapshot = self.repo.tree_snapshot(commit, Some(&Arc::new(index))).await,
+        Err(e) => tracing::warn!(commit = %commit.to_hex(), "no tree snapshot, no index to build it from: {e}"),
+      }
+    }
+    if let Some(snapshot) = snapshot {
+      let _ = self.snapshot.set(snapshot);
+    }
   }
 
   async fn get_commit_at(&self, commit: &ObjectId) -> Result<CommitMeta, GfsError> {

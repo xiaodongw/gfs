@@ -235,6 +235,93 @@ async fn a_local_mount_serves_every_tree_shape_from_its_tree_snapshot() {
   }
 }
 
+/// A workspace with local commits keeps its own index on a remount, so the
+/// mount does not fetch the pinned commit's -- and must still list from the
+/// commit's tree snapshot rather than fall back to libgit2's listings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remount_over_local_commits_still_lists_from_the_tree_snapshot() {
+  let clone_dir = tempfile::tempdir().unwrap();
+  let clone = clone_dir.path().join("clone");
+  Job::clone_fixture("basic", &clone);
+  let tmp = tempfile::tempdir().unwrap();
+  let cache = tempfile::tempdir().unwrap();
+  let workspace = tmp.path().join("ws");
+
+  let mount = |sockets: std::path::PathBuf| {
+    let (workspace, cache, clone) = (workspace.clone(), cache.path().to_owned(), clone.clone());
+    async move {
+      let (host, listener) = gfs_mount::MountHost::bind(gfs_mount::HostConfig {
+        socket: sockets.join("host.sock"),
+        grpc_endpoint: "http://127.0.0.1:1".to_owned(),
+        http_endpoint: "http://127.0.0.1:1".to_owned(),
+        token: String::new(),
+        lease_policy: gfs_types::LeasePolicy::adr_0006(),
+        fs: gfs_test::mount::fs_config(),
+        odb_residency_bytes: 0,
+        registry: None,
+      })
+      .unwrap();
+      tokio::spawn(std::sync::Arc::clone(&host).serve(listener));
+      let daemon = host
+        .mount(gfs_mount::MountSpec {
+          workspace,
+          cache_dir: cache,
+          grpc_endpoint: String::new(),
+          http_endpoint: String::new(),
+          token: String::new(),
+          repository_id: gfs_types::RepositoryId::parse("local-pending").unwrap(),
+          revision_selector: "main".to_owned(),
+          cache_quota_bytes: 1 << 30,
+          fs: gfs_test::mount::fs_config(),
+          overlay: gfs_overlay::OverlayConfig::default(),
+          mount: gfs_mount::MountConfig::default(),
+          lease_policy: gfs_types::LeasePolicy::adr_0006(),
+          local_clone: Some(clone),
+          prewarm: false,
+          pin: None,
+        })
+        .await
+        .unwrap();
+      (host, daemon)
+    }
+  };
+
+  let first_sockets = tempfile::tempdir().unwrap();
+  let (host, _daemon) = mount(first_sockets.path().to_owned()).await;
+  let ws = workspace.clone();
+  on_fs(move || {
+    std::fs::write(ws.join("local.txt"), b"unpushed\n").unwrap();
+    let (ok, out) = git_in(&ws, &["add", "local.txt"]);
+    assert!(ok, "{out}");
+    let (ok, out) = git_in(&ws, &["commit", "-q", "-m", "left behind"]);
+    assert!(ok, "{out}");
+  })
+  .await;
+  host.shutdown().await;
+
+  let second_sockets = tempfile::tempdir().unwrap();
+  let (host, daemon) = mount(second_sockets.path().to_owned()).await;
+  let ws = workspace.clone();
+  let (head, status) = on_fs(move || {
+    snapshot_tree(&ws).unwrap();
+    let head = git_in(&ws, &["log", "-1", "--format=%s"]).1;
+    let (ok, status) = git_in(&ws, &["status", "--porcelain"]);
+    assert!(ok, "{status}");
+    (head, status)
+  })
+  .await;
+  assert_eq!(head.trim(), "left behind", "the local commit was adopted");
+  assert_eq!(status.trim(), "", "the kept index matches the local HEAD");
+  let report = daemon.inspect();
+  assert_eq!(
+    (report.stats.directory_pages, report.listing_dirs),
+    (0, 0),
+    "a walk of the remount lists from the snapshot: {:?}",
+    report.stats
+  );
+  host.shutdown().await;
+}
+
 fn walkdir(root: &std::path::Path) -> Vec<std::path::PathBuf> {
   let mut out = Vec::new();
   let mut stack = vec![root.to_path_buf()];

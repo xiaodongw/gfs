@@ -660,6 +660,9 @@ impl Mount {
           .map_err(unwind)?,
       )
     };
+    // Fetching the index loads the tree snapshot with it; adopted local
+    // commits skipped that, and their mount must not lose the snapshot too.
+    resolved.pin.client.load_tree_snapshot().await;
     let index_ms = step.elapsed().as_millis();
     let step = std::time::Instant::now();
     crate::gitdir::seed_git_dir(&crate::gitdir::SeedSpec {

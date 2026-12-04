@@ -136,7 +136,8 @@ pub trait SnapshotSource: Send + Sync + std::fmt::Debug {
   /// The pinned commit's whole tree, when this source has it on this
   /// machine: the filesystem then answers listings and lookups from it
   /// directly instead of through [`SnapshotSource::list_directory`] and its
-  /// listing cache. Local mode, once the mount has read the commit's index.
+  /// listing cache. Local mode, once the mount has read the commit's index or
+  /// called [`SnapshotSource::load_tree_snapshot`].
   fn tree_snapshot(&self) -> Option<std::sync::Arc<crate::snapshot::TreeSnapshot>> {
     None
   }
@@ -231,6 +232,12 @@ pub trait SnapshotSource: Send + Sync + std::fmt::Debug {
 
   /// The `.git/index` for a commit, with ADR 0009's stat data and cache tree.
   async fn commit_index(&self, commit: &ObjectId) -> Result<Vec<u8>, GfsError>;
+
+  /// Make [`SnapshotSource::tree_snapshot`] answer, for a mount that does not
+  /// fetch the pinned commit's index (one that adopts local commits keeps its
+  /// own): the cached snapshot, else one built from the commit's index. A
+  /// no-op once it answers, and for a source that has none.
+  async fn load_tree_snapshot(&self) {}
 
   async fn get_commit(&self) -> Result<CommitMeta, GfsError> {
     let commit = self.binding().commit.clone();
