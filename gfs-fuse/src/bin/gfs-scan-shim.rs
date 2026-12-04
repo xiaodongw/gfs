@@ -39,8 +39,10 @@
 //! `gfs-git-shim.rs` rather than shared: this crate is deliberately entry
 //! points only, and each shim stays one self-contained file.
 
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+
+#[path = "../pass_through.rs"]
+mod pass_through;
 
 pub(crate) fn main() {
   let args: Vec<String> = std::env::args().skip(1).collect();
@@ -80,12 +82,7 @@ pub(crate) fn main() {
     }
   }
 
-  let Some(real) = real_tool(&tool) else {
-    eprintln!("gfs: no real `{tool}` found on PATH beyond this shim");
-    std::process::exit(127);
-  };
-  let error = std::process::Command::new(real).args(&args).exec();
-  eprintln!("gfs: cannot exec real {tool}: {error}");
+  eprintln!("{}", pass_through::exec(&tool, &args));
   std::process::exit(127);
 }
 
@@ -342,30 +339,6 @@ fn in_gfs_workspace() -> bool {
     current = directory.parent();
   }
   false
-}
-
-/// The first binary named `tool` on PATH that is not this shim.
-///
-/// Compared by canonical path rather than by directory, so a symlink installed
-/// under another name still cannot exec itself in a loop.
-fn real_tool(tool: &str) -> Option<PathBuf> {
-  let own = std::env::current_exe()
-    .ok()
-    .and_then(|p| p.canonicalize().ok());
-  let path = std::env::var_os("PATH")?;
-  for dir in std::env::split_paths(&path) {
-    let candidate = dir.join(tool);
-    if !candidate.is_file() {
-      continue;
-    }
-    if let (Some(own), Ok(resolved)) = (&own, candidate.canonicalize()) {
-      if &resolved == own {
-        continue;
-      }
-    }
-    return Some(candidate);
-  }
-  None
 }
 
 #[cfg(test)]

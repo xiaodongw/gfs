@@ -30,8 +30,10 @@
 //! within reach, `git clone` is real `git clone`. `GFS_SHIM_BYPASS` disables
 //! delegation outright.
 
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+
+#[path = "../pass_through.rs"]
+mod pass_through;
 
 /// Object-database maintenance: each of these enumerates or rewrites the whole
 /// store, which through a projection means downloading it. Refused with the
@@ -79,12 +81,7 @@ pub(crate) fn main() {
 
   // Everything else: the real git, found on PATH past this shim's own
   // directory. `exec` so exit codes, signals, and streams are git's own.
-  let Some(git) = real_git() else {
-    eprintln!("gfs: no real `git` found on PATH beyond this shim");
-    std::process::exit(127);
-  };
-  let error = std::process::Command::new(git).args(&args).exec();
-  eprintln!("gfs: cannot exec real git: {error}");
+  eprintln!("{}", pass_through::exec("git", &args));
   std::process::exit(127);
 }
 
@@ -227,30 +224,6 @@ fn in_gfs_workspace() -> bool {
     current = directory.parent();
   }
   false
-}
-
-/// The first `git` on PATH that is not this shim.
-///
-/// Compared by canonical path rather than by directory, so a symlink installed
-/// under another name still cannot exec itself in a loop.
-fn real_git() -> Option<PathBuf> {
-  let own = std::env::current_exe()
-    .ok()
-    .and_then(|p| p.canonicalize().ok());
-  let path = std::env::var_os("PATH")?;
-  for dir in std::env::split_paths(&path) {
-    let candidate = dir.join("git");
-    if !candidate.is_file() {
-      continue;
-    }
-    if let (Some(own), Ok(resolved)) = (&own, candidate.canonicalize()) {
-      if &resolved == own {
-        continue;
-      }
-    }
-    return Some(candidate);
-  }
-  None
 }
 
 #[cfg(test)]
