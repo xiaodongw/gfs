@@ -38,9 +38,9 @@ fn walk(dir: &std::path::Path, root: &std::path::Path) -> Vec<String> {
 }
 
 /// Wait for a background prefetch to do something, or give up.
-async fn until(mount: &Mount, done: impl Fn(gfs_mount::FsStats) -> bool) -> bool {
+async fn until(mount: &Mount, done: impl Fn(&Mount) -> bool) -> bool {
   for _ in 0..100 {
-    if done(mount.fs.stats()) {
+    if done(mount) {
       return true;
     }
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -122,8 +122,11 @@ async fn reading_a_directory_through_fetches_the_rest_of_it() {
   })
   .await;
 
+  // Done when all four small files are local: the three reads and the one
+  // left to guess. Any earlier sign of progress races the guess -- the
+  // prefetch starts at the third open, and can be what fetches that file.
   assert!(
-    until(&mount, |s| s.prefetched_blobs > 0).await,
+    until(&mount, |m| m.fs.cache_stats().fetches == 4).await,
     "reading three files out of one directory should have fetched the rest"
   );
   let stats = mount.fs.stats();
