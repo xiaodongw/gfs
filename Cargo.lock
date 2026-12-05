@@ -589,6 +589,7 @@ dependencies = [
  "gfs-overlay",
  "gfs-proto",
  "gfs-search",
+ "gfs-test",
  "gfs-types",
  "http",
  "http-body-util",

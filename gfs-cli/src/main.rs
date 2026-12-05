@@ -239,16 +239,17 @@ enum Command {
   /// Unmount a workspace if it is mounted, then delete its directory.
   ///
   /// Takes the path directly, so it runs from anywhere. Refuses a directory
-  /// that is not a gfs workspace -- one with neither a live mount nor a
-  /// `.git/gfs/mount.json` -- because what follows is a recursive delete.
+  /// that is not a gfs workspace -- not mounted, and holding neither gfs's
+  /// state nor an overlay -- because what follows is a recursive delete. A
+  /// workspace given up with `gfs unmount` is still one.
   ///
   /// Also refuses, listing what it found, when the workspace holds work that
   /// exists nowhere else: commits on a local branch or a detached HEAD that no
   /// remote-tracking ref or tag reaches, a stash, or uncommitted changes. A
   /// local-mode workspace's branches and stash are its clone's and survive;
   /// its worktree entry in the clone is deleted with it. An unmounted
-  /// workspace's working tree cannot be read, so it is refused too; `gfs
-  /// remount` it first.
+  /// workspace's working tree cannot be read, so it is refused too; mount it
+  /// again to check, or pass --force.
   Remove {
     workspace: PathBuf,
     /// Delete it anyway, with whatever unsaved work it holds.
@@ -1097,11 +1098,16 @@ fn do_remove(workspace: &std::path::Path, force: bool) -> Result<()> {
   let state_dir = gfs_mount::state::state_dir_for_workspace(&workspace);
 
   let live = gfs_mount::control::is_live(&control_socket_of(&state_dir));
-  if !live && registry::recorded(&workspace).map_err(gfs)?.is_none() {
-    // `recorded` also detaches a mount whose host was killed, so a stale
-    // FUSE mount is not what is deleted through below.
+  // `recorded` first: it also detaches a mount whose host was killed, so a
+  // stale FUSE mount is neither what the folder check reads nor what is
+  // deleted through below.
+  if !live
+    && registry::recorded(&workspace).map_err(gfs)?.is_none()
+    && !registry::is_workspace_folder(&workspace)
+  {
     bail!(
-      "{} is not a gfs workspace (no live mount and no .git/gfs/mount.json); not deleting it",
+      "{} is not a gfs workspace (not mounted, and no gfs state or overlay in it); \
+       not deleting it",
       workspace.display()
     );
   }
@@ -1109,19 +1115,8 @@ fn do_remove(workspace: &std::path::Path, force: bool) -> Result<()> {
     refuse_unsaved_work(&workspace, live)?;
   }
   // A local-mode workspace is a worktree of its clone; its entry there goes
-  // with it. Named before the unmount, while the gitfile is still served, and
-  // only when it looks like one gfs made -- this is a recursive delete of a
-  // path a file in the workspace names.
-  let worktree_admin = gfs_mount::worktree::gitfile_target(&workspace).filter(|admin| {
-    let ours = admin
-      .file_name()
-      .is_some_and(|n| n.to_string_lossy().starts_with(gfs_mount::worktree::ADMIN_PREFIX));
-    let in_worktrees = admin
-      .parent()
-      .and_then(|p| p.file_name())
-      .is_some_and(|n| n == "worktrees");
-    ours && in_worktrees && admin.join(gfs_mount::passthrough::STATE_SUBDIR).is_dir()
-  });
+  // with it. Named before the unmount, while the gitfile is still served.
+  let worktree_admin = gfs_mount::worktree::owned_admin(&workspace);
   if live {
     match call(&state_dir, &Request::Unmount)? {
       Response::Unmounted => println!("unmounted {}", workspace.display()),
@@ -1193,7 +1188,7 @@ fn refuse_unsaved_work(workspace: &std::path::Path, mounted: bool) -> Result<()>
   match &found.changes {
     None => lines.push(
       "  uncommitted changes: unknown, the workspace is not mounted \
-       (gfs remount it to check)"
+       (mount it again to check)"
         .to_owned(),
     ),
     Some(changes) if !changes.is_empty() => {

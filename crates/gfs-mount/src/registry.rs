@@ -197,6 +197,22 @@ pub fn recorded(workspace: &Path) -> Result<Option<MountState>, GfsError> {
   }
 }
 
+/// Whether `workspace` is a folder gfs made, mounted or not: gfs's state
+/// directory is there (`.git/gfs/`, or `gfs/` in the worktree entry its
+/// gitfile names), or the overlay (`.gfs/overlay/`). `gfs unmount` deletes
+/// `mount.json` so `remount` skips the folder, which leaves this, not
+/// [`recorded`], to say that a cleanly unmounted folder is still a workspace.
+///
+/// Call [`recorded`] first: it detaches a dead mount, which would otherwise
+/// answer every probe here with ENOTCONN.
+pub fn is_workspace_folder(workspace: &Path) -> bool {
+  state_dir_for_workspace(workspace).is_dir()
+    || workspace
+      .join(crate::passthrough::OVERLAY_HOME)
+      .join("overlay")
+      .is_dir()
+}
+
 /// The request that mounts a workspace again as its record describes it.
 ///
 /// `fallback` supplies the options a record written before they were kept

@@ -168,7 +168,8 @@ forgets); its 0-target no-op is the outlier, as every other run re-analyzed
   native worktree's does.
 - `git worktree remove -f -f <ws>` in the clone deletes an unmounted gfs
   workspace and its entry cleanly (two `-f` because the entry is locked).
-- Known gap, older than this change: `gfs unmount` deletes `mount.json` (so
-  `remount` skips it), and `gfs remove` then refuses the folder as "not a gfs
-  workspace". In this layout a user falling back to `rm -rf` leaves the
-  locked entry and its index in the clone.
+- Found during the bench, older than this change and fixed after it:
+  `gfs unmount` deletes `mount.json` (so `remount` skips it), and `gfs remove`
+  then refused the folder as "not a gfs workspace"; the `rm -rf` fallback
+  left the locked entry and its index in the clone. `gfs remove` now
+  recognizes the state directory or the overlay instead.

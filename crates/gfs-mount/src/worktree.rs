@@ -79,6 +79,23 @@ pub fn gitfile_target(workspace: &Path) -> Option<PathBuf> {
   })
 }
 
+/// The admin directory `workspace`'s gitfile names, only when it looks like
+/// one gfs registered: a `gfs-` entry under some `worktrees/`, holding gfs's
+/// state. `gfs remove` deletes it recursively, so a gitfile naming anything
+/// else is not trusted.
+pub fn owned_admin(workspace: &Path) -> Option<PathBuf> {
+  gitfile_target(workspace).filter(|admin| {
+    let ours = admin
+      .file_name()
+      .is_some_and(|n| n.to_string_lossy().starts_with(ADMIN_PREFIX));
+    let in_worktrees = admin
+      .parent()
+      .and_then(|p| p.file_name())
+      .is_some_and(|n| n == "worktrees");
+    ours && in_worktrees && admin.join(crate::passthrough::STATE_SUBDIR).is_dir()
+  })
+}
+
 /// The common directory of `git_dir` when it is a linked worktree's admin
 /// directory, from its `commondir` file.
 pub fn common_dir(git_dir: &Path) -> Option<PathBuf> {

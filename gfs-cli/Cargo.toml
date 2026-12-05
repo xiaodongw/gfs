@@ -43,6 +43,8 @@ hyper-util = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# The mount harness, for the `gfs remove` smoke test against a real workspace.
+gfs-test = { workspace = true }
 
 [lints]
 workspace = true
