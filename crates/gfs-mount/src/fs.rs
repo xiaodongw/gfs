@@ -2398,13 +2398,14 @@ impl Gfs {
           // first entry could be emitted. The meta is a placeholder a
           // directory always satisfies; lookup and getattr re-stat.
           if record.ino == ROOT_INO {
+            let directory = self.git.root_kind() == fuser::FileType::Directory;
             state.children.push(Child::Git {
               name: GIT_DIR_NAME.as_bytes().to_vec(),
               meta: GitMeta {
-                kind: fuser::FileType::Directory,
+                kind: self.git.root_kind(),
                 size: 0,
-                perm: 0o755,
-                nlink: 2,
+                perm: if directory { 0o755 } else { 0o644 },
+                nlink: if directory { 2 } else { 1 },
                 mtime: std::time::UNIX_EPOCH,
                 ctime: std::time::UNIX_EPOCH,
               },

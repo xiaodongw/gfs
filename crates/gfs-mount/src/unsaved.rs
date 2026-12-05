@@ -10,11 +10,14 @@
 //!
 //! Stock Git answers every question, the same Git the agent used to make the
 //! work, so "unsaved" means exactly what `git status` and `git log` would show.
+//!
+//! A local-mode workspace that is a linked worktree of its clone
+//! (`crate::worktree`) keeps its branches and stash in the clone, where they
+//! outlive the folder; only a detached `HEAD` no ref reaches and uncommitted
+//! edits are its alone.
 
 use std::ffi::OsStr;
 use std::path::Path;
-
-use crate::passthrough::GIT_DIR_NAME;
 
 /// A ref holding commits that no remote-tracking ref (or tag) reaches.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +52,8 @@ impl UnsavedWork {
 /// agent made. A detached `HEAD` at a commit on no ref -- a mount pinned to a
 /// bare SHA -- is reported, because nothing can tell that pin apart from work.
 pub fn unsaved_work(workspace: &Path, mounted: bool) -> Result<UnsavedWork, String> {
-  let git_dir = workspace.join(GIT_DIR_NAME);
+  let git_dir = crate::state::git_dir_for_workspace(workspace);
+  let linked = crate::worktree::common_dir(&git_dir).is_some();
   let refs_git = |args: &[&str]| {
     git(
       [OsStr::new("--git-dir"), git_dir.as_os_str()]
@@ -58,17 +62,29 @@ pub fn unsaved_work(workspace: &Path, mounted: bool) -> Result<UnsavedWork, Stri
     )
   };
 
-  let mut refs: Vec<String> = refs_git(&["for-each-ref", "--format=%(refname)", "refs/heads/"])?
-    .lines()
-    .map(str::to_owned)
-    .collect();
+  let mut refs: Vec<String> = if linked {
+    Vec::new()
+  } else {
+    refs_git(&["for-each-ref", "--format=%(refname)", "refs/heads/"])?
+      .lines()
+      .map(str::to_owned)
+      .collect()
+  };
   // `symbolic-ref -q` fails exactly when HEAD is detached.
   if refs_git(&["symbolic-ref", "-q", "HEAD"]).is_err() {
     refs.insert(0, "HEAD".to_owned());
   }
   let mut unpushed = Vec::new();
+  // What counts as saved: anything a remote-tracking ref or a tag reaches,
+  // and in a linked worktree any branch too, since branches are the clone's.
+  let mut saved = vec!["--not", "--remotes", "--tags"];
+  if linked {
+    saved.push("--branches");
+  }
   for name in refs {
-    let count = refs_git(&["rev-list", "--count", &name, "--not", "--remotes", "--tags"])?;
+    let mut args = vec!["rev-list", "--count", name.as_str()];
+    args.extend(&saved);
+    let count = refs_git(&args)?;
     let commits = count
       .trim()
       .parse()
@@ -78,9 +94,10 @@ pub fn unsaved_work(workspace: &Path, mounted: bool) -> Result<UnsavedWork, Stri
     }
   }
 
-  let stash = !refs_git(&["for-each-ref", "--format=%(refname)", "refs/stash"])?
-    .trim()
-    .is_empty();
+  let stash = !linked
+    && !refs_git(&["for-each-ref", "--format=%(refname)", "refs/stash"])?
+      .trim()
+      .is_empty();
 
   let changes = if mounted {
     let out = git(

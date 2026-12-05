@@ -272,6 +272,7 @@ impl Mount {
       work_ref_root: (!grant.work_ref_root.is_empty()).then(|| grant.work_ref_root.clone()),
       local_clone: None,
       objects_dir: None,
+      worktree_admin: None,
     };
 
     let overlay_dir = tempfile::tempdir().unwrap();
@@ -561,6 +562,45 @@ impl Job {
       .status()
       .unwrap();
     assert!(status.success(), "cloning the fixture");
+    // Detached, so the clone has no branch checked out: a local-mode
+    // workspace is a worktree of the clone, and Git keeps one branch in one
+    // worktree -- mounting `main` over a clone on `main` would be detached.
+    let status = std::process::Command::new("git")
+      .env_clear()
+      .env("GIT_CONFIG_GLOBAL", "/dev/null")
+      .env("GIT_CONFIG_SYSTEM", "/dev/null")
+      .env("PATH", "/usr/bin:/bin")
+      .arg("-C")
+      .arg(dest)
+      .args(["checkout", "-q", "--detach"])
+      .status()
+      .unwrap();
+    assert!(status.success(), "detaching the clone");
+  }
+
+  /// Where this job's overlay lives on disk: in the folder, beside the
+  /// gitfile, for a local-mode worktree; in the state directory otherwise.
+  /// Read with nothing mounted, or through the mount from a test thread.
+  pub fn overlay_dir(&self) -> PathBuf {
+    match gfs_mount::worktree::gitfile_target(&self.workspace) {
+      Some(_) => self
+        .workspace
+        .join(gfs_mount::passthrough::OVERLAY_HOME)
+        .join("overlay"),
+      None => self.state_dir.join("overlay"),
+    }
+  }
+
+  /// A local-mode job in the self-contained `.git` layout a workspace mounted
+  /// before the worktree layout keeps (ADR 0011): the folder already has a
+  /// `.git` directory, so the daemon seeds that instead of registering a
+  /// worktree of the clone.
+  pub async fn local_self_contained(fixture: &str, revision: &str) -> Job {
+    let tmp = tempfile::tempdir().unwrap();
+    let clone = tmp.path().join("clone");
+    Job::clone_fixture(fixture, &clone);
+    std::fs::create_dir_all(tmp.path().join("ws").join(".git")).unwrap();
+    Job::local_from(&clone, revision, tmp).await
   }
 
   /// A local-mode job over an existing clone. `tmp` holds the workspace and
@@ -580,7 +620,6 @@ impl Job {
     let cache = tempfile::tempdir().unwrap();
     let clone = clone.to_path_buf();
     let workspace = tmp.path().join("ws");
-    let state_dir = gfs_mount::state::state_dir_for_workspace(&workspace);
 
     let config = gfs_mount::HostConfig {
       socket: tmp.path().join("host.sock"),
@@ -620,6 +659,9 @@ impl Job {
       })
       .await
       .unwrap();
+    // Asked of the daemon: a worktree's state is in the clone, named by a
+    // gitfile that only exists once the mount has registered it.
+    let state_dir = PathBuf::from(daemon.inspect().state_dir);
 
     Job {
       host,

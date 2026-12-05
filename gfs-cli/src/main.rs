@@ -244,9 +244,11 @@ enum Command {
   ///
   /// Also refuses, listing what it found, when the workspace holds work that
   /// exists nowhere else: commits on a local branch or a detached HEAD that no
-  /// remote-tracking ref or tag reaches, a stash, or uncommitted changes. An
-  /// unmounted workspace's working tree cannot be read, so it is refused too;
-  /// `gfs remount` it first.
+  /// remote-tracking ref or tag reaches, a stash, or uncommitted changes. A
+  /// local-mode workspace's branches and stash are its clone's and survive;
+  /// its worktree entry in the clone is deleted with it. An unmounted
+  /// workspace's working tree cannot be read, so it is refused too; `gfs
+  /// remount` it first.
   Remove {
     workspace: PathBuf,
     /// Delete it anyway, with whatever unsaved work it holds.
@@ -1106,6 +1108,20 @@ fn do_remove(workspace: &std::path::Path, force: bool) -> Result<()> {
   if !force {
     refuse_unsaved_work(&workspace, live)?;
   }
+  // A local-mode workspace is a worktree of its clone; its entry there goes
+  // with it. Named before the unmount, while the gitfile is still served, and
+  // only when it looks like one gfs made -- this is a recursive delete of a
+  // path a file in the workspace names.
+  let worktree_admin = gfs_mount::worktree::gitfile_target(&workspace).filter(|admin| {
+    let ours = admin
+      .file_name()
+      .is_some_and(|n| n.to_string_lossy().starts_with(gfs_mount::worktree::ADMIN_PREFIX));
+    let in_worktrees = admin
+      .parent()
+      .and_then(|p| p.file_name())
+      .is_some_and(|n| n == "worktrees");
+    ours && in_worktrees && admin.join(gfs_mount::passthrough::STATE_SUBDIR).is_dir()
+  });
   if live {
     match call(&state_dir, &Request::Unmount)? {
       Response::Unmounted => println!("unmounted {}", workspace.display()),
@@ -1137,6 +1153,9 @@ fn do_remove(workspace: &std::path::Path, force: bool) -> Result<()> {
     .map_err(gfs)?;
   std::fs::remove_dir_all(&workspace)
     .with_context(|| format!("deleting {}", workspace.display()))?;
+  if let Some(admin) = &worktree_admin {
+    gfs_mount::worktree::deregister(admin).map_err(gfs)?;
+  }
   println!("removed {}", workspace.display());
   Ok(())
 }

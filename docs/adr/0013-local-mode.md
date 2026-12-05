@@ -141,3 +141,35 @@ shim. The two hooks the daemon installs are not shims and stay:
   land there directly. Rejected: it makes the workspace's writes the clone's
   problem and the `alternates` line already gives Git the read side for free;
   `git push origin` is one command and leaves the clone's refs to the clone.
+
+## Amendment, 2026-12-04: a workspace is a linked worktree of its clone
+
+The alternatives above rejected a real worktree because gfs's settings would
+have to move to per-worktree config, and the workspace's ref writes would land
+in the clone. In use the second was the point: a commit made in a workspace
+lived only in its own `.git`, so `gfs remove` deleted every commit never
+pushed. The first turned out cheap; universe already has
+`extensions.worktreeConfig`.
+
+So a new local mount registers a linked worktree: `<ws>/.git` is a gitfile
+into `<clone>/.git/worktrees/gfs-<name>-<hash>/`, which holds `HEAD`, the
+index, `config.worktree` (including gfs's `gfs/config`) and the daemon's small
+state (`mount.json`, `gfs.json`). Refs, objects, remotes and hooks are the
+clone's. ADR 0009's per-mount refs stay a property of remote mode, where
+many subjects share a gateway.
+
+| Rule | Why |
+| --- | --- |
+| Standard admin dir in the clone, not a `.git` folder with `commondir` | Every Git command that iterates worktrees reads each one's `HEAD`; through a mount, one hung daemon hangs Git in the clone and every workspace |
+| Every entry locked | the clone's `git worktree prune`/`gc` must keep an unmounted workspace; `git worktree remove` in the clone must not delete through a mount |
+| A branch checked out elsewhere: `mount` detaches at its tip, `gfs switch` refuses | two worktrees on one branch move it under each other's index |
+| The overlay stays in the folder, at `<ws>/.gfs/` under the mount point | it holds every file the workspace writes; it belongs on the disk the user chose, as a native worktree's files do |
+| A remount whose branch moved to its own commits adopts them at the base | the commit moved the clone's branch; that is the same workspace returning |
+| A folder with a self-contained `.git` keeps that layout | existing workspaces hold local commits a refusal would strand |
+| New branches and upstreams go through `git update-ref` / `git config` | Git's locking, packed refs and reflogs apply |
+
+`gfs remove` deletes the entry with the folder, and its guard narrows: a
+worktree's branches and stash are the clone's, so only a detached `HEAD` no
+ref reaches and uncommitted changes are refused. Gone in this layout: the
+`local` remote, the seeded ref view, object import on `gfs switch`. Kept: the
+`refs/gfs/mounts/` anchor, which covers a pin `HEAD` has moved off.

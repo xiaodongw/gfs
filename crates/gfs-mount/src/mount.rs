@@ -464,6 +464,12 @@ pub struct Mount {
   /// its own state afterwards resolves through it, because the on-disk path
   /// now resolves into the mount.
   git: Arc<GitDirHandle>,
+  /// A linked worktree of the clone (`crate::worktree`): its admin directory,
+  /// which is the git dir `git` holds. `None` for a self-contained `.git`.
+  worktree_admin: Option<PathBuf>,
+  /// Held for its descriptor: a linked worktree's overlay content is read and
+  /// written through it once the mount shadows the folder.
+  _overlay_home: Option<Arc<GitDirHandle>>,
   /// The one overlay, for the life of the mount. Opened — SQLite connection
   /// and all — *before* the workspace was mounted over, because SQLite
   /// resolves symlinks in database paths: reopening it later, even through
@@ -548,17 +554,53 @@ impl Mount {
     // Opening first would open through the dead mount and get ENOTCONN.
     adopt_or_refuse_workspace(&config.workspace)?;
 
-    let real_git = config.workspace.join(GIT_DIR_NAME);
+    // Local mode mounts a linked worktree of the clone (`crate::worktree`),
+    // its git dir an admin directory in the clone and `.git` a gitfile --
+    // unless the folder already holds a self-contained `.git` from before
+    // that layout, which it keeps, local commits and all.
+    let dotgit = config.workspace.join(GIT_DIR_NAME);
+    let worktree = match &local {
+      Some(local) if !dotgit.is_dir() => {
+        let common = clone_common_dir(local);
+        let admin = crate::worktree::gitfile_target(&config.workspace)
+          .unwrap_or_else(|| crate::worktree::admin_dir(&common, &config.workspace));
+        Some((admin, common))
+      }
+      _ => None,
+    };
+    let worktree_admin = worktree.as_ref().map(|(admin, _)| admin.clone());
+    let real_git = worktree_admin.clone().unwrap_or_else(|| dotgit.clone());
     // Whether this call created the git dir, so a mount the server rejects can
     // remove exactly what it made: `CreateMount` runs after the directories
     // exist (the overlay needs them), but a refused mount must still leave no
     // trace behind — an orchestrator distinguishes "never mounted" from
     // "mounted and crashed" by what is on disk.
     let fresh = !real_git.exists();
-    prepare_state_dir(&state_dir_for_workspace(&config.workspace))?;
+    if let Some((admin, common)) = &worktree {
+      crate::worktree::register(common, admin, &config.workspace)?;
+    }
+    prepare_state_dir(&real_git.join(crate::passthrough::STATE_SUBDIR))?;
 
     // The retained handle: the one way to the state once the mount shadows it.
+    // A linked worktree's state is outside the mount, so the handle is only a
+    // convenience there; what the mount serves at `.git` is then the gitfile,
+    // through a handle of its own.
     let git = Arc::new(GitDirHandle::open(&real_git)?);
+    let served_git = match &worktree {
+      Some(_) => Arc::new(GitDirHandle::open(&dotgit)?),
+      None => Arc::clone(&git),
+    };
+    // A linked worktree's overlay stays in the folder, under the mount point
+    // (`OVERLAY_HOME`), reached after the mount through a handle of its own; a
+    // self-contained `.git` keeps it in its state directory.
+    let overlay_home = config.workspace.join(crate::passthrough::OVERLAY_HOME);
+    let overlay_handle = match &worktree {
+      Some(_) => {
+        prepare_state_dir(&overlay_home)?;
+        Some(Arc::new(GitDirHandle::open(&overlay_home)?))
+      }
+      None => None,
+    };
 
     // A leftover `.git` from a previous session may hold local commits: a
     // `HEAD` past the last seeded commit. They are the agent's work, and the
@@ -582,6 +624,10 @@ impl Mount {
     let unwind = |e: GfsError| {
       if fresh {
         let _ = std::fs::remove_dir_all(&real_git);
+        if worktree.is_some() {
+          let _ = std::fs::remove_file(&dotgit);
+          let _ = std::fs::remove_dir_all(&overlay_home);
+        }
         let _ = std::fs::remove_dir(&config.workspace);
       }
       e
@@ -601,12 +647,46 @@ impl Mount {
       resolved.facts.ref_name = pin.ref_name.clone();
       resolved.pin.ref_name = pin.ref_name.clone();
     }
+    resolved.facts.worktree_admin = worktree_admin.clone();
+    // A branch another worktree has checked out -- the clone's own `master`,
+    // most often -- is mounted detached at its tip, as `git worktree add
+    // --detach` would: two worktrees on one branch would each move it under
+    // the other's index.
+    if let (Some((admin, common)), Some(name)) = (&worktree, resolved.facts.ref_name.clone()) {
+      if let Some(other) = crate::worktree::checked_out_elsewhere(common, admin, &name) {
+        tracing::warn!(
+          branch = %name,
+          worktree = %other.display(),
+          "the branch is checked out in another worktree; mounting detached at its tip"
+        );
+        resolved.facts.ref_name = None;
+        resolved.pin.ref_name = None;
+      }
+    }
     // The refusal half of the local-commits story, now that the selector is a
     // commit and the two can be compared. Mounting past the base would need a
     // rebase nobody asked for; mounting *at* it (the arm below) is how the
     // commits get pushed or exported. Checked before the overlay opens, so
     // its binding check never sees the moved pin and never drops the edits
     // that belong with the local commits.
+    if let Some((local_head, seeded)) = &local_commits {
+      // A linked worktree's commits moved the clone's branch itself, so the
+      // branch now resolves to them rather than to their base. That is the
+      // same workspace coming back, not a request to move: mount at the base
+      // the overlay and the view were on, as a remount of the commit would.
+      if worktree.is_some() && resolved.pin.commit.to_hex() == *local_head {
+        let ref_name = resolved.facts.ref_name.clone();
+        let at_base = resolve_pin(&config, local.as_ref(), seeded, 1)
+          .await
+          .map_err(unwind)?;
+        // The first resolution anchored its commit in the clone; that anchor
+        // is released, or it would outlive every mount.
+        std::mem::replace(&mut resolved, at_base).pin.release().await;
+        resolved.facts.ref_name = ref_name.clone();
+        resolved.pin.ref_name = ref_name;
+        resolved.facts.worktree_admin = worktree_admin.clone();
+      }
+    }
     if let Some((local, seeded)) = &local_commits {
       let pinned = resolved.pin.commit.to_hex();
       if pinned != *seeded {
@@ -638,7 +718,14 @@ impl Mount {
     // restarted against a moved branch cannot silently adopt the previous
     // pin's edits.
     let step = std::time::Instant::now();
-    let overlay = open_overlay(&config, &git, &resolved).map_err(unwind)?;
+    let (overlay_dir, overlay_store) = match &overlay_handle {
+      Some(handle) => (overlay_home.join("overlay"), handle.root().join("overlay")),
+      None => (
+        git.real_path().join(crate::passthrough::STATE_SUBDIR).join("overlay"),
+        git.state_dir().join("overlay"),
+      ),
+    };
+    let overlay = open_overlay(&config, &overlay_dir, &overlay_store, &resolved).map_err(unwind)?;
     let overlay_ms = step.elapsed().as_millis();
     // The real `.git` (ADR 0009): seeded on local disk before the mount
     // shadows it, `objects/info/alternates` pointing at the projection with a
@@ -679,7 +766,7 @@ impl Mount {
       Arc::clone(&resolved.pin.client),
       Arc::clone(&cache),
       Arc::new(GitPassthrough::new(
-        Arc::clone(&git),
+        served_git,
         odb.as_ref().map(|odb| Arc::clone(&odb.store)),
       )),
       Arc::clone(&overlay),
@@ -718,6 +805,8 @@ impl Mount {
       odb,
       local,
       git,
+      worktree_admin,
+      _overlay_home: overlay_handle,
       overlay,
       publisher,
       fs,
@@ -749,7 +838,10 @@ impl Mount {
   /// The state directory's on-disk location, for reports: what an operator or
   /// an orchestrator would act on from outside this process.
   fn state_dir_on_disk(&self) -> PathBuf {
-    state_dir_for_workspace(&self.config.workspace)
+    match &self.worktree_admin {
+      Some(admin) => admin.join(crate::passthrough::STATE_SUBDIR),
+      None => state_dir_for_workspace(&self.config.workspace),
+    }
   }
 
   pub fn config(&self) -> &MountSpec {
@@ -853,6 +945,11 @@ impl Mount {
     &self,
     git_relative: impl IntoIterator<Item = String>,
   ) -> Vec<crate::inode::StaleEntry> {
+    // A linked worktree's git dir is not in the mount: the kernel holds
+    // nothing of it to forget.
+    if self.worktree_admin.is_some() {
+      return Vec::new();
+    }
     git_relative
       .into_iter()
       .filter_map(|rel| {
@@ -1172,6 +1269,7 @@ impl Mount {
 
     let started = std::time::Instant::now();
     let mut resolved = resolve_pin(&self.config, self.local.as_ref(), &selector, next_epoch).await?;
+    resolved.facts.worktree_admin = self.worktree_admin.clone();
     let commit = resolved.pin.commit.clone();
     // A local-mode switch pins a commit and names the branch separately: the
     // branch may exist only in the workspace, where the clone cannot resolve
@@ -1353,10 +1451,15 @@ impl Mount {
     let serialized = self.repinning.lock().await;
     let git_dir = self.git.root().to_path_buf();
     let head = crate::gitdir::local_head(&git_dir);
-    // Commits made here live in the workspace's own objects. Copied into the
-    // clone first, so every commit a branch or revision here names resolves
-    // there -- to pin it, anchor it, and read `HEAD` when judging edits.
-    local.import_objects(git_dir.join("objects")).await?;
+    let linked = self.worktree_admin.clone();
+    // Commits made in a self-contained `.git` live in the workspace's own
+    // objects. Copied into the clone first, so every commit a branch or
+    // revision here names resolves there -- to pin it, anchor it, and read
+    // `HEAD` when judging edits. A linked worktree's commits are the clone's
+    // already.
+    if linked.is_none() {
+      local.import_objects(git_dir.join("objects")).await?;
+    }
 
     // Where to go: the commit, the branch `HEAD` will name, whether the
     // branch still has to be created, the upstream it gets, and whether that
@@ -1390,6 +1493,18 @@ impl Mount {
         }
       }
     } else if let Some(commit) = workspace_branch(&git_dir, target) {
+      // Git's rule for worktrees: a branch checked out in another one is
+      // refused, never shared.
+      if let Some(admin) = &linked {
+        let common = crate::worktree::common_dir(admin).unwrap_or_else(|| admin.clone());
+        let refname = format!("refs/heads/{target}");
+        if let Some(other) = crate::worktree::checked_out_elsewhere(&common, admin, &refname) {
+          return Err(GfsError::new(
+            ErrorCode::FailedPrecondition,
+            format!("'{target}' is already used by worktree at '{}'", other.display()),
+          ));
+        }
+      }
       (commit, Some(target.to_owned()), false, None, false)
     } else if let Ok(commit) = local.resolve(&format!("refs/heads/{target}")).await {
       let upstream = crate::gitdir::CloneRemotes::read(local.clone_path()).upstream(target);
@@ -1421,10 +1536,10 @@ impl Mount {
     if head.as_deref() == Some(commit.as_str()) {
       // Only `HEAD` moves.
       if create_ref {
-        write_branch_ref(&git_dir, target, &commit, &mut wrote)?;
+        write_branch_ref(&git_dir, linked.as_deref(), target, &commit, &mut wrote)?;
       }
       if let (Some(branch), Some(upstream)) = (&branch, &upstream) {
-        add_branch_upstream(&git_dir, branch, upstream, &mut wrote)?;
+        add_branch_upstream(&git_dir, linked.as_deref(), branch, upstream, &mut wrote)?;
       }
       let head_line = match &branch {
         Some(branch) => format!("ref: refs/heads/{branch}\n"),
@@ -1475,10 +1590,10 @@ impl Mount {
       .plan_carry(&local, &pinned, &head, &target_oid, target)
       .await?;
     if create_ref {
-      write_branch_ref(&git_dir, target, &commit, &mut wrote)?;
+      write_branch_ref(&git_dir, linked.as_deref(), target, &commit, &mut wrote)?;
     }
     if let (Some(branch), Some(upstream), false) = (&branch, &upstream, track) {
-      add_branch_upstream(&git_dir, branch, upstream, &mut wrote)?;
+      add_branch_upstream(&git_dir, linked.as_deref(), branch, upstream, &mut wrote)?;
     }
     let previous = (
       self.selector.lock().expect("selector").clone(),
@@ -1492,7 +1607,14 @@ impl Mount {
       *self.selector.lock().expect("selector") = previous.0;
       *self.work_branch.lock().expect("work branch") = previous.1;
       if create_ref {
-        let _ = std::fs::remove_file(git_dir.join("refs/heads").join(target));
+        match &linked {
+          Some(admin) => {
+            let _ = crate::worktree::delete_ref(admin, &format!("refs/heads/{target}"));
+          }
+          None => {
+            let _ = std::fs::remove_file(git_dir.join("refs/heads").join(target));
+          }
+        }
       }
     }
     // What was written ahead of the re-pin (the re-seed may not rewrite an
@@ -3147,6 +3269,7 @@ async fn resolve_pin(
     work_ref_root: (!grant.work_ref_root.is_empty()).then(|| grant.work_ref_root.clone()),
     local_clone: None,
     objects_dir: None,
+    worktree_admin: None,
   };
 
   let root = crate::fs::root_entry(tree.clone());
@@ -3219,6 +3342,7 @@ async fn resolve_local_pin(
     work_ref_root: None,
     local_clone: Some(local.clone_path().to_path_buf()),
     objects_dir: Some(local.objects_directory().to_path_buf()),
+    worktree_admin: None,
   };
   let root = crate::fs::root_entry(pin.tree.clone());
   Ok(Resolved {
@@ -3248,15 +3372,14 @@ async fn resolve_local_pin(
 /// retained handle, which stays true after the mount shadows the path.
 fn open_overlay(
   config: &MountSpec,
-  git: &GitDirHandle,
+  overlay_dir: &Path,
+  store_root: &Path,
   resolved: &Resolved,
 ) -> Result<Arc<Overlay>, GfsError> {
-  let overlay_dir = state_dir_for_workspace(&config.workspace).join("overlay");
-  let store_root = git.state_dir().join("overlay");
   let overlay = Arc::new(
     Overlay::open_with_store_root(
-      &overlay_dir,
-      &store_root,
+      overlay_dir,
+      store_root,
       &Binding {
         repository_id: config.repository_id.as_str().to_owned(),
         base_commit: resolved.pin.commit.to_qualified(),
@@ -3382,6 +3505,16 @@ pub(crate) fn detach(path: &Path) {
 }
 
 /// Where a pre-ADR-0011 mount kept its state: the sibling `<workspace>.gfs`.
+/// The clone's common git directory: where its refs, objects and shared
+/// config live, and where its `worktrees/` are.
+fn clone_common_dir(local: &crate::local::LocalRepository) -> PathBuf {
+  let objects = local.objects_directory();
+  let common = objects.parent().unwrap_or(objects);
+  common
+    .canonicalize()
+    .unwrap_or_else(|_| common.to_path_buf())
+}
+
 fn legacy_state_dir(workspace: &Path) -> PathBuf {
   let mut name = workspace.as_os_str().to_os_string();
   name.push(".gfs");
@@ -3474,27 +3607,25 @@ fn workspace_branch(git_dir: &std::path::Path, name: &str) -> Option<String> {
 }
 
 /// A ref's commit in the workspace, loose or packed; `None` for a symbolic
-/// one.
+/// one. A linked worktree's are the clone's.
 fn workspace_ref(git_dir: &std::path::Path, refname: &str) -> Option<String> {
-  if let Ok(loose) = std::fs::read_to_string(git_dir.join(refname)) {
-    return (!loose.starts_with("ref: ")).then(|| loose.trim().to_owned());
-  }
-  let packed = std::fs::read_to_string(git_dir.join("packed-refs")).ok()?;
-  packed.lines().find_map(|line| {
-    let (target, name) = line.split_once(' ')?;
-    (name == refname).then(|| target.to_owned())
-  })
+  crate::worktree::read_ref(git_dir, refname)
 }
 
 /// Write `refs/heads/<name>`, recording it and any directory it created in
-/// `wrote` (relative to the git dir) for the kernel to be told.
+/// `wrote` (relative to the git dir) for the kernel to be told. A linked
+/// worktree's branch is created in the clone, through Git.
 fn write_branch_ref(
   git_dir: &std::path::Path,
+  linked: Option<&std::path::Path>,
   name: &str,
   commit: &str,
   wrote: &mut Vec<String>,
 ) -> Result<(), GfsError> {
   let rel = format!("refs/heads/{name}");
+  if let Some(admin) = linked {
+    return crate::worktree::create_ref(admin, &rel, commit);
+  }
   let io = |e: std::io::Error| GfsError::internal(format!("writing {rel}: {e}"));
   let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
   crate::gitdir::create_dirs(git_dir, parent, wrote).map_err(io)?;
@@ -3507,10 +3638,14 @@ fn write_branch_ref(
 /// Git would put it -- unless the branch already has a section.
 fn add_branch_upstream(
   git_dir: &std::path::Path,
+  linked: Option<&std::path::Path>,
   branch: &str,
   upstream: &crate::gitdir::Upstream,
   wrote: &mut Vec<String>,
 ) -> Result<(), GfsError> {
+  if let Some(admin) = linked {
+    return crate::worktree::set_upstream(admin, branch, upstream);
+  }
   let path = git_dir.join("config");
   let io = |e: std::io::Error| GfsError::internal(format!("updating .git/config: {e}"));
   let mut config = std::fs::read_to_string(&path).map_err(io)?;

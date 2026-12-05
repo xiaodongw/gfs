@@ -60,7 +60,7 @@ fn traced_status(ws: &std::path::Path) -> (String, u64, String) {
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
   };
-  let trace = ws.join(".git/status-trace2");
+  let trace = gfs_mount::state::git_dir_for_workspace(&ws).join("status-trace2");
   let _ = std::fs::remove_file(&trace);
   let status = git(Some(&trace), &["status", "--porcelain"]);
   let text = std::fs::read_to_string(&trace).unwrap();

@@ -62,6 +62,7 @@ pub mod source;
 pub mod state;
 pub mod trace;
 pub mod unsaved;
+pub mod worktree;
 
 pub use cache::{BlobCache, CacheStats, Hydration};
 pub use client::SnapshotClient;

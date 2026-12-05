@@ -65,12 +65,12 @@ async fn the_hook_is_installed_and_status_still_tells_the_truth() {
 
   // The seed must have found the binary and wired the config.
   // gfs's settings live in the file `.git/config` includes.
-  let config = std::fs::read_to_string(job.workspace.join(".git/gfs/config")).unwrap();
+  let config = std::fs::read_to_string(gfs_mount::state::git_dir_for_workspace(&job.workspace).join("gfs/config")).unwrap();
   assert!(
     config.contains("fsmonitor = "),
     "the hook must be installed when the binary is findable:\n{config}"
   );
-  let hook = job.workspace.join(".git/hooks/gfs-fsmonitor");
+  let hook = gfs_mount::state::git_dir_for_workspace(&job.workspace).join("hooks/gfs-fsmonitor");
   assert!(hook.is_file(), "the hook script must exist");
 
   let ws = job.workspace.clone();
@@ -196,7 +196,7 @@ async fn the_token_advances_when_the_workspace_changes() {
   let backend = Backend::start("basic").await;
   let job = Job::start(&backend, "main").await;
 
-  let hook = job.workspace.join(".git/hooks/gfs-fsmonitor");
+  let hook = gfs_mount::state::git_dir_for_workspace(&job.workspace).join("hooks/gfs-fsmonitor");
   let ask = |token: &str| {
     let out = std::process::Command::new(&hook)
       .current_dir(&job.workspace)
@@ -249,7 +249,7 @@ async fn the_answer_is_a_delta_and_a_quiet_status_rewrites_nothing() {
   let backend = Backend::start("basic").await;
   let job = Job::start(&backend, "main").await;
 
-  let hook = job.workspace.join(".git/hooks/gfs-fsmonitor");
+  let hook = gfs_mount::state::git_dir_for_workspace(&job.workspace).join("hooks/gfs-fsmonitor");
   let ask = |token: &str| {
     let out = std::process::Command::new(&hook)
       .current_dir(&job.workspace)
@@ -334,7 +334,7 @@ async fn the_answer_is_a_delta_and_a_quiet_status_rewrites_nothing() {
   let (first, quiet, rewritten, plain) = on_fs(move || {
     let identity = |ws: &std::path::Path| {
       use std::os::unix::fs::MetadataExt;
-      let m = std::fs::metadata(ws.join(".git/index")).unwrap();
+      let m = std::fs::metadata(gfs_mount::state::git_dir_for_workspace(&ws).join("index")).unwrap();
       (m.ino(), m.mtime(), m.mtime_nsec())
     };
     let (ok, first) = git_in(&ws, &["status", "--porcelain"]);
@@ -374,7 +374,7 @@ async fn the_answer_stays_a_delta_after_the_vanished_cap() {
   install_hook_on_path();
   let backend = Backend::start("basic").await;
   let job = Job::start(&backend, "main").await;
-  let hook = job.workspace.join(".git/hooks/gfs-fsmonitor");
+  let hook = gfs_mount::state::git_dir_for_workspace(&job.workspace).join("hooks/gfs-fsmonitor");
   let ask = |token: &str| {
     let out = std::process::Command::new(&hook)
       .current_dir(&job.workspace)
@@ -443,14 +443,14 @@ async fn gfs_switch_carries_edits_the_two_commits_agree_on() {
     &["switch", "-q", "-c", "deep"][..],
     &["add", "a"],
     &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "deep"],
-    &["switch", "-q", "main"],
+    &["switch", "-q", "--detach", "main"],
   ] {
     let (ok, out) = git_in(&clone, args);
     assert!(ok, "{out}");
   }
   let job = Job::local_from(&clone, "main", tempfile::tempdir().unwrap()).await;
   let ws = job.workspace.clone();
-  let config = std::fs::read_to_string(ws.join(".git/gfs/config")).unwrap();
+  let config = std::fs::read_to_string(gfs_mount::state::git_dir_for_workspace(&ws).join("gfs/config")).unwrap();
   assert!(config.contains("fsmonitor"), "the hook must be answering:\n{config}");
 
   let refusal = |target: &str| {
@@ -754,7 +754,7 @@ async fn gfs_switch_leaves_local_commits_on_their_branch() {
 /// off writes the index without that extension, and the next status would
 /// then be testing no cache at all.
 fn traced_status(ws: &std::path::Path) -> (String, u64, u64, String) {
-  let trace = ws.join(".git/status-trace2");
+  let trace = gfs_mount::state::git_dir_for_workspace(&ws).join("status-trace2");
   let _ = std::fs::remove_file(&trace);
   let out = std::process::Command::new("git")
     .env_clear()

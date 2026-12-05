@@ -94,7 +94,10 @@ impl DirectMountPublisher {
             GfsError::internal(format!("reading the workspace directory: {}", e.kind()))
           })?
           .filter_map(Result::ok)
-          .find(|entry| entry.file_name() != crate::passthrough::GIT_DIR_NAME);
+          .find(|entry| {
+            entry.file_name() != crate::passthrough::GIT_DIR_NAME
+              && entry.file_name() != crate::passthrough::OVERLAY_HOME
+          });
         if let Some(stray) = stray {
           return Err(GfsError::new(
             ErrorCode::FailedPrecondition,

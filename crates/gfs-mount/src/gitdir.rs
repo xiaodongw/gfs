@@ -60,6 +60,13 @@ pub struct GitDirFacts {
   /// seeds the relative pointer at the projection instead.
   pub local_clone: Option<std::path::PathBuf>,
   pub objects_dir: Option<std::path::PathBuf>,
+  /// Local mode as a linked worktree of the clone (`crate::worktree`): the
+  /// admin directory's on-disk path. The seed then writes only what is the
+  /// worktree's own -- `HEAD`, the index, `config.worktree` -- and leaves
+  /// refs, objects and the shared config to the clone. `None` is the
+  /// self-contained `.git` of ADR 0011, which a workspace mounted before the
+  /// worktree layout keeps.
+  pub worktree_admin: Option<std::path::PathBuf>,
 }
 
 /// A commit's identity lines, with the byte-exact fields base64url-encoded.
@@ -266,7 +273,12 @@ fn workspace_caches(
       // DIR_SHOW_OTHER_DIRECTORIES | DIR_HIDE_EMPTY_DIRECTORIES
       (1 << 1) | (1 << 2)
     },
-    info_exclude: blob(&git_dir.join("info/exclude")),
+    // A linked worktree's `info/exclude` is the clone's.
+    info_exclude: blob(
+      &crate::worktree::common_dir(git_dir)
+        .unwrap_or_else(|| git_dir.to_path_buf())
+        .join("info/exclude"),
+    ),
     excludes_file: blob(&excludes_file),
     token: format!("gfs:{generation}:{instance_id}:0"),
   })
@@ -357,16 +369,31 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<Vec<String>, gfs_types::error
   // creation is never news to the kernel.
   std::fs::create_dir_all(dir).map_err(|e| io("git dir", e))?;
   let mut wrote = Vec::new();
-  create_dirs(dir, "objects/info", &mut wrote).map_err(|e| io("objects", e))?;
-  create_dirs(dir, "refs/heads", &mut wrote).map_err(|e| io("refs", e))?;
+  let facts = spec.facts;
+  let linked = facts.worktree_admin.as_deref();
+  if linked.is_none() {
+    create_dirs(dir, "objects/info", &mut wrote).map_err(|e| io("objects", e))?;
+    create_dirs(dir, "refs/heads", &mut wrote).map_err(|e| io("refs", e))?;
+  }
   create_dirs(dir, "hooks", &mut wrote).map_err(|e| io("hooks", e))?;
 
   // The pinned ref view: one branch, captured at pin time. A live-projected ref
   // would move under an index that still describes the old commit, and Git
   // would report the whole repository as modified.
-  let facts = spec.facts;
+  //
+  // A linked worktree's branches are the clone's: `HEAD` names one, and the
+  // branch is created there only when it does not exist yet. An existing one
+  // is never moved -- the pin was resolved from it, or it is the clone's to
+  // move.
   match facts.ref_name.as_deref() {
     _ if spec.preserve_local_head => {}
+    Some(name) if name.starts_with("refs/heads/") && linked.is_some() => {
+      std::fs::write(dir.join("HEAD"), format!("ref: {name}\n")).map_err(|e| io("HEAD", e))?;
+      wrote.push("HEAD".to_owned());
+      if crate::worktree::read_ref(dir, name).is_none() {
+        crate::worktree::create_ref(linked.expect("linked"), name, &facts.commit.to_hex())?;
+      }
+    }
     Some(name) if name.starts_with("refs/heads/") => {
       std::fs::write(dir.join("HEAD"), format!("ref: {name}\n")).map_err(|e| io("HEAD", e))?;
       wrote.push("HEAD".to_owned());
@@ -393,13 +420,18 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<Vec<String>, gfs_types::error
   // object store where it stands, exactly as `git worktree` does, and an
   // absolute path is the truthful one — this folder cannot outlive that
   // clone, wherever it is copied.
-  let alternates = match &facts.objects_dir {
-    Some(objects) => format!("{}\n", objects.display()),
-    None => format!("{}\n", crate::passthrough::ALTERNATES_POINTER),
-  };
-  std::fs::write(dir.join("objects/info/alternates"), alternates)
-    .map_err(|e| io("alternates", e))?;
-  wrote.push("objects/info/alternates".to_owned());
+  //
+  // A linked worktree has no objects directory of its own: the clone's is
+  // its common one.
+  if linked.is_none() {
+    let alternates = match &facts.objects_dir {
+      Some(objects) => format!("{}\n", objects.display()),
+      None => format!("{}\n", crate::passthrough::ALTERNATES_POINTER),
+    };
+    std::fs::write(dir.join("objects/info/alternates"), alternates)
+      .map_err(|e| io("alternates", e))?;
+    wrote.push("objects/info/alternates".to_owned());
+  }
 
   // The required configuration, and the reason each line exists. None of this
   // is enforceable -- `git -c` overrides any of it -- which is why the
@@ -418,13 +450,28 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<Vec<String>, gfs_types::error
   // No `core.worktree`: the git dir sits inside the working tree, so Git
   // infers the parent directory — and an absolute worktree path here would
   // break the copied-folder story the relative alternates exists for.
-  let mut config = String::from(
+  // Hook paths: relative to the worktree root inside a self-contained
+  // `.git`, so a copied folder keeps working (ADR 0011); absolute into the
+  // admin directory for a linked worktree, whose `.git` is a file.
+  let hooks = match linked {
+    Some(admin) => format!("{}/hooks", admin.display()),
+    None => ".git/hooks".to_owned(),
+  };
+  let mut config = String::from(if linked.is_some() {
+    "# Written by gfs on every seed; included from `config.worktree`, which is\n\
+     # yours. The clone's shared config applies underneath both.\n\
+     [core]\n"
+  } else {
+    // A linked worktree keeps the clone's `logallrefupdates`: its branches
+    // are the clone's, and so are their reflogs.
     "# Written by gfs on every seed; included from `.git/config`, which is\n\
      # yours. A setting there overrides the same one here.\n\
      [core]\n\
-     \tfilemode = true\n\
+     \tlogallrefupdates = false\n"
+  });
+  config.push_str(
+    "\tfilemode = true\n\
      \tautocrlf = false\n\
-     \tlogallrefupdates = false\n\
      # A shipped index's dev/ino/uid/gid cannot match this host; comparing them\n\
      # would re-hash the whole tree (1 615 MiB on linux, measured).\n\
      \tcheckStat = minimal\n\
@@ -437,7 +484,7 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<Vec<String>, gfs_types::error
     // Relative to the worktree root, where Git runs the hook — never the
     // daemon's own handle path, which no other process can exec, and never
     // an absolute path, which would break the copied folder (ADR 0011).
-    config.push_str("\tfsmonitor = .git/hooks/gfs-fsmonitor\n");
+    config.push_str(&format!("\tfsmonitor = {hooks}/gfs-fsmonitor\n"));
   }
   if lfs_filter.is_some() {
     // The filter is a correctness requirement, not an optimization (ADR 0012,
@@ -455,13 +502,13 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<Vec<String>, gfs_types::error
     // the shim speaks the long-running protocol and is named here. The
     // clean/smudge pair stays as documentation-by-configuration and for
     // manual invocation.
-    config.push_str(
+    config.push_str(&format!(
       "[filter \"lfs\"]\n\
-       \tclean = .git/hooks/gfs-lfs-filter clean %f\n\
-       \tsmudge = .git/hooks/gfs-lfs-filter smudge %f\n\
-       \tprocess = .git/hooks/gfs-lfs-filter process\n\
+       \tclean = {hooks}/gfs-lfs-filter clean %f\n\
+       \tsmudge = {hooks}/gfs-lfs-filter smudge %f\n\
+       \tprocess = {hooks}/gfs-lfs-filter process\n\
        \trequired = true\n",
-    );
+    ));
   } else {
     // Without the shim, an expanded workspace is one `git add` away from
     // committing expanded content. Entries only expand when the server has an
@@ -487,11 +534,11 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<Vec<String>, gfs_types::error
     std::fs::set_permissions(&hint, std::fs::Permissions::from_mode(0o755))
       .map_err(|e| io("post-checkout hint", e))?;
     wrote.push("hooks/gfs-post-checkout".to_owned());
-    config.push_str(
+    config.push_str(&format!(
       "[hook \"gfs-switch-hint\"]\n\
        \tevent = post-checkout\n\
-       \tcommand = .git/hooks/gfs-post-checkout\n",
-    );
+       \tcommand = {hooks}/gfs-post-checkout\n",
+    ));
   }
   config.push_str(
     "# `repack -a` without `-l` copies every borrowed object out of the\n\
@@ -548,8 +595,10 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<Vec<String>, gfs_types::error
   }
   // Local mode: the clone's remotes, so `git push origin` reaches the host the
   // clone pushes to, and the clone itself as `local` (see [`CloneRemotes`]).
+  // A linked worktree reads the clone's remotes from the shared config, and
+  // needs no `local`: its branches already are the clone's.
   let clone_remotes = match (&facts.work_ref_root, &facts.local_clone) {
-    (None, Some(clone)) => Some(CloneRemotes::read(clone)),
+    (None, Some(clone)) if linked.is_none() => Some(CloneRemotes::read(clone)),
     _ => None,
   };
   if let Some(remotes) = &clone_remotes {
@@ -574,14 +623,21 @@ pub fn seed_git_dir(spec: &SeedSpec<'_>) -> Result<Vec<String>, gfs_types::error
   create_dirs(dir, crate::passthrough::STATE_SUBDIR, &mut wrote).map_err(|e| io("gfs dir", e))?;
   write_atomic(&dir.join(GFS_CONFIG), config.as_bytes()).map_err(|e| io("gfs config", e))?;
   wrote.push(GFS_CONFIG.to_owned());
-  if write_user_config(dir, facts, clone_remotes.as_ref(), spec.track_upstream)
-    .map_err(|e| io("config", e))?
-  {
-    wrote.push("config".to_owned());
-  }
-
-  if write_packed_refs(dir, facts, clone_remotes.as_ref()).map_err(|e| io("packed-refs", e))? {
-    wrote.push("packed-refs".to_owned());
+  if linked.is_some() {
+    // `config.worktree` is the worktree's own file, as `.git/config` is a
+    // self-contained one's; the shared config already names every upstream.
+    if write_worktree_config(dir).map_err(|e| io("config.worktree", e))? {
+      wrote.push("config.worktree".to_owned());
+    }
+  } else {
+    if write_user_config(dir, facts, clone_remotes.as_ref(), spec.track_upstream)
+      .map_err(|e| io("config", e))?
+    {
+      wrote.push("config".to_owned());
+    }
+    if write_packed_refs(dir, facts, clone_remotes.as_ref()).map_err(|e| io("packed-refs", e))? {
+      wrote.push("packed-refs".to_owned());
+    }
   }
 
   if let Some(index) = spec.index {
@@ -869,6 +925,19 @@ exit 0
 /// relative include path against the including file's directory.
 const GFS_CONFIG_INCLUDE: &str = "[include]\n\tpath = gfs/config\n";
 
+/// A linked worktree's `config.worktree`: [`GFS_CONFIG`] included, and the
+/// rest Git's and the user's (`git config --worktree` writes here). Written
+/// only when it does not include the gfs file yet. Returns whether it wrote.
+fn write_worktree_config(dir: &std::path::Path) -> Result<bool, std::io::Error> {
+  let path = dir.join("config.worktree");
+  let existing = std::fs::read_to_string(&path).unwrap_or_default();
+  if existing.contains(GFS_CONFIG_INCLUDE) {
+    return Ok(false);
+  }
+  write_atomic(&path, format!("{GFS_CONFIG_INCLUDE}{existing}").as_bytes())?;
+  Ok(true)
+}
+
 /// `.git/config` belongs to Git and the user, as in any repository:
 /// `git config`, `git branch -u` and `git switch` write here, and a repin must
 /// not undo them. gfs's own settings live in [`GFS_CONFIG`], included first
@@ -1124,8 +1193,8 @@ pub fn local_head(git_dir: &std::path::Path) -> Option<String> {
   let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
   let head = head.trim();
   if let Some(name) = head.strip_prefix("ref: ") {
-    let target = std::fs::read_to_string(git_dir.join(name.trim())).ok()?;
-    return Some(target.trim().to_owned());
+    // A linked worktree's branch is in the clone, loose or packed.
+    return crate::worktree::read_ref(git_dir, name.trim());
   }
   Some(head.to_owned())
 }
@@ -1166,6 +1235,7 @@ mod tests {
       commit_meta: None,
       local_clone: None,
       objects_dir: None,
+      worktree_admin: None,
       refs: Some(vec![
         gfs_types::RefTarget {
           name: "refs/heads/main".to_owned(),

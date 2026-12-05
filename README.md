@@ -84,15 +84,20 @@ gfs mount --local ~/src/monorepo --rev main --workspace ~/work/change-1
 gfs mount --local ~/src/monorepo --rev main --workspace ~/work/change-2
 ```
 
-Each workspace is a lazily presented tree over the clone's own object
-database: `objects/info/alternates` borrows the clone's `objects` directory
-outright, as `git worktree` does, and the index, `packed-refs`, history, and
-search are answered by libgit2 in-process. Blobs are served from memory, so
-nothing is copied to disk; a lease anchor under `refs/gfs/mounts/` in the
-clone holds the pinned commit against `gc` until unmount. The clone is
-seeded as `origin`, so `git push origin HEAD:my-branch` moves a commit back
-over the filesystem. The measured comparison with `git worktree add` and with
-the server mount is in [benchmarks/local-mode.md](benchmarks/local-mode.md).
+Each workspace is a real linked worktree of the clone, presented lazily:
+`.git` is a gitfile into `<clone>/.git/worktrees/gfs-<name>/`, so branches,
+objects and remotes are the clone's own and a commit made in a workspace is
+a commit on a branch of the clone, with nothing to push and nothing for
+`gfs remove` to lose. Git keeps one branch in one worktree: a branch the
+clone (or another workspace) has checked out is mounted detached at its tip,
+and `gfs switch` to it is refused. The entry is locked, so the clone's
+`git worktree prune` keeps it while unmounted; `gfs remove` deletes it. The
+index, history and search are answered by libgit2 in-process, and blobs are
+served from memory, so nothing is copied to disk. Files the workspace writes
+stay in its own folder (`.gfs/` under the mount point). A workspace mounted
+before this layout keeps its self-contained `.git`. The measured comparison
+with `git worktree add` and with the server mount is in
+[benchmarks/local-mode.md](benchmarks/local-mode.md).
 
 Three flags trade something for speed, measured in
 [benchmarks/fuse-levers.md](benchmarks/fuse-levers.md) (how to repeat every
@@ -111,8 +116,7 @@ for a 161k-file switch on a 1.3M-file monorepo. `gfs switch <branch>` (and
 instead, in 1–5 s whatever the difference. It follows Git's rules:
 uncommitted edits travel when both commits agree on the path, the switch is
 refused naming the paths when not, staged changes are refused, and commits
-made with a stock `git commit` stay on their branch (their objects are
-copied into the clone so the view can be pinned to them). After a stock
+made with a stock `git commit` stay on their branch. After a stock
 checkout of a thousand files or more, a hook says which `gfs switch` would
 have done it. Numbers: [docs/performance.md](docs/performance.md#branch-switches-in-local-mode-2026-09-30).
 

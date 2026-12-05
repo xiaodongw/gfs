@@ -64,28 +64,33 @@ async fn a_local_mount_presents_the_clone_commit_without_a_server() {
   assert_eq!(report.health.state, gfs_mount::HealthState::Healthy);
   assert!(report.repository_id.starts_with("local-"), "{report:?}");
 
-  // The object store is borrowed, not projected: the alternates file names the
-  // clone's objects directory and there is no `.git/gfs/objects`.
-  let (alternates, projection) = on_fs({
+  // The workspace is a linked worktree of the clone: `.git` is a gitfile into
+  // the clone's `worktrees/`, and the clone lists the entry, locked.
+  let (gitfile, worktrees) = on_fs({
     let ws = ws.clone();
+    let clone = clone.clone();
     move || {
       (
-        std::fs::read_to_string(ws.join(".git/objects/info/alternates")).unwrap(),
-        ws.join(".git/gfs/objects").exists(),
+        std::fs::read_to_string(ws.join(".git")).unwrap(),
+        git_in(&clone, &["worktree", "list", "--porcelain"]).1,
       )
     }
   })
   .await;
-  assert_eq!(
-    alternates.trim(),
-    clone.join(".git/objects").to_str().unwrap(),
-    "alternates borrows the clone"
+  let worktrees_dir = clone.canonicalize().unwrap().join(".git/worktrees/gfs-");
+  assert!(
+    gitfile.starts_with(&format!("gitdir: {}", worktrees_dir.display())),
+    "{gitfile}"
   );
-  assert!(!projection, "local mode presents no projection");
+  assert!(
+    worktrees.contains(&format!("worktree {}\n", ws.display())),
+    "{worktrees}"
+  );
+  assert!(worktrees.contains("locked gfs workspace"), "{worktrees}");
 
   // Stock Git over the workspace: clean, with history, with the clone's own
-  // remotes (so a push goes where the clone's would), the clone itself as
-  // `local`, and the pinned commit anchored in the clone.
+  // remotes and branches (so a push goes where the clone's would), and the
+  // pinned commit anchored in the clone.
   let head = git_in(&clone, &["rev-parse", "HEAD"]).1.trim().to_owned();
   let clone_origin = git_in(&clone, &["remote", "get-url", "origin"]).1;
   let (status, log, remotes, refs, anchors) = on_fs({
@@ -95,9 +100,8 @@ async fn a_local_mount_presents_the_clone_commit_without_a_server() {
       (
         git_in(&ws, &["status", "--porcelain", "--branch"]),
         git_in(&ws, &["log", "-1", "--format=%H"]),
-        git_in(&ws, &["remote", "get-url", "origin"]).1
-          + &git_in(&ws, &["remote", "get-url", "local"]).1,
-        git_in(&ws, &["rev-parse", "origin/main", "local/main"]),
+        git_in(&ws, &["remote", "get-url", "origin"]).1 + &git_in(&ws, &["remote"]).1,
+        git_in(&ws, &["rev-parse", "origin/main", "main"]),
         git_in(&clone, &["for-each-ref", "refs/gfs/mounts/"]),
       )
     }
@@ -111,8 +115,8 @@ async fn a_local_mount_presents_the_clone_commit_without_a_server() {
   assert_eq!(log.1.trim(), head, "{}", log.1);
   assert_eq!(
     remotes,
-    format!("{}{}\n", clone_origin, clone.display()),
-    "origin is the clone's origin, local is the clone"
+    format!("{clone_origin}origin\n"),
+    "the clone's remotes, and no `local`: the branches already are the clone's"
   );
   assert!(refs.0, "{}", refs.1);
   assert_eq!(refs.1, format!("{head}\n{head}\n"));
@@ -150,9 +154,9 @@ async fn a_local_mount_presents_the_clone_commit_without_a_server() {
     gfs_search::ExecutionStatus::Complete
   );
 
-  // Edit, commit with stock Git, push back into the clone over the filesystem
-  // by its `local` remote.
-  let (edit, add, commit, push, landed) = on_fs({
+  // Edit and commit with stock Git on a new branch: the commit lands on a
+  // branch of the clone, with no push.
+  let (edit, switch, add, commit, landed) = on_fs({
     let ws = ws.clone();
     let clone = clone.clone();
     move || {
@@ -163,14 +167,11 @@ async fn a_local_mount_presents_the_clone_commit_without_a_server() {
       .unwrap();
       std::fs::write(ws.join("NOTES.md"), b"from a local-mode workspace\n").unwrap();
       let edit = git_in(&ws, &["status", "--porcelain"]);
+      let switch = git_in(&ws, &["switch", "-q", "-c", "from-workspace"]);
       let add = git_in(&ws, &["add", "-A"]);
       let commit = git_in(&ws, &["commit", "-q", "-m", "local edit"]);
-      let push = git_in(
-        &ws,
-        &["push", "-q", "local", "HEAD:refs/heads/from-workspace"],
-      );
       let landed = git_in(&clone, &["show", "from-workspace:NOTES.md"]);
-      (edit, add, commit, push, landed)
+      (edit, switch, add, commit, landed)
     }
   })
   .await;
@@ -179,9 +180,9 @@ async fn a_local_mount_presents_the_clone_commit_without_a_server() {
     "{}",
     edit.1
   );
+  assert!(switch.0, "{}", switch.1);
   assert!(add.0, "{}", add.1);
   assert!(commit.0, "{}", commit.1);
-  assert!(push.0, "{}", push.1);
   assert_eq!(
     landed.1.trim(),
     "from a local-mode workspace",
@@ -189,8 +190,7 @@ async fn a_local_mount_presents_the_clone_commit_without_a_server() {
     landed.1
   );
 
-  // Unmounting releases the anchor: nothing of the workspace stays in the clone
-  // but the branch it pushed.
+  // Unmounting releases the anchor; the branch and the worktree entry stay.
   drop(job);
   let anchors = git_in(&clone, &["for-each-ref", "refs/gfs/"]).1;
   assert!(anchors.trim().is_empty(), "anchors linger: {anchors}");
@@ -320,6 +320,9 @@ async fn a_remount_over_local_commits_still_lists_from_the_tree_snapshot() {
     report.stats
   );
   host.shutdown().await;
+  // Mounting at the base re-resolved the pin; no anchor of either outlives it.
+  let anchors = git_in(&clone, &["for-each-ref", "refs/gfs/mounts/"]).1;
+  assert!(anchors.trim().is_empty(), "anchors linger: {anchors}");
 }
 
 fn walkdir(root: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -631,7 +634,7 @@ async fn gfs_switch_moves_a_local_view_between_branches_without_a_checkout() {
   let look = |ws: std::path::PathBuf| {
     on_fs(move || {
       (
-        std::fs::read_to_string(ws.join(".git/HEAD")).unwrap(),
+        std::fs::read_to_string(gfs_mount::state::git_dir_for_workspace(&ws).join("HEAD")).unwrap(),
         std::fs::read(ws.join("src/main.rs")).unwrap(),
         git_in(&ws, &["status", "--porcelain"]).1,
         oracle(&ws),
@@ -645,8 +648,8 @@ async fn gfs_switch_moves_a_local_view_between_branches_without_a_checkout() {
   })
   .await;
 
-  // A branch only the clone has, never pushed: created here with no
-  // upstream, as a worktree of the clone would see it.
+  // The clone's branch, never pushed: shared with no upstream, as in any
+  // worktree of the clone.
   let Response::Refresh(report) = job.call(switch("old", false, false)).await else {
     panic!("switch refused");
   };
@@ -666,24 +669,33 @@ async fn gfs_switch_moves_a_local_view_between_branches_without_a_checkout() {
   assert!(!old_line(&branches).contains('['), "{branches}");
   assert_eq!(job.daemon.inspect().overlay.entries, 0);
 
-  // A branch from the clone's branch by its remote-tracking name: it tracks
-  // `local/old`, by the `local` refspec, as `git switch -c` would.
+  // A branch from a remote-tracking ref: it tracks `origin/main`, as
+  // `git switch -c` would, and is created in the clone.
   let Response::Refresh(_) = job
     .call(Request::Switch {
       selector: "topic".to_owned(),
       branch: None,
       create: true,
-      start_point: Some("local/old".to_owned()),
+      start_point: Some("origin/main".to_owned()),
       detach: false,
     })
     .await
   else {
-    panic!("switch -c from local/old refused");
+    panic!("switch -c from origin/main refused");
   };
   let (head, _, status, plain, branches) = look(ws.clone()).await;
   assert_eq!(head, "ref: refs/heads/topic\n");
   assert_eq!(status, plain);
-  assert!(branches.contains("[local/old]"), "{branches}");
+  let topic_tracks = |branches: &str| {
+    branches
+      .lines()
+      .any(|l| l.get(2..).is_some_and(|l| l.starts_with("topic ")) && l.contains("[origin/main]"))
+  };
+  assert!(topic_tracks(&branches), "{branches}");
+  assert!(
+    git_in(&clone, &["rev-parse", "--verify", "-q", "topic"]).0,
+    "the new branch is the clone's"
+  );
 
   // A new branch where HEAD is: only HEAD moves.
   let Response::Refresh(report) = job.call(switch("new", true, false)).await else {
@@ -709,7 +721,7 @@ async fn gfs_switch_moves_a_local_view_between_branches_without_a_checkout() {
   assert_eq!(status, plain);
   assert!(branches.contains("[origin/main]"), "{branches}");
   assert!(!old_line(&branches).contains('['), "{branches}");
-  assert!(branches.contains("[local/old]"), "{branches}");
+  assert!(topic_tracks(&branches), "{branches}");
   assert!(branches.contains(" new "), "{branches}");
   let name = on_fs({
     let ws = ws.clone();
@@ -723,6 +735,12 @@ async fn gfs_switch_moves_a_local_view_between_branches_without_a_checkout() {
     refused(switch("v1.0", false, false)).await,
     "a tag is not a branch"
   );
+  // A branch another worktree has checked out -- here the clone -- is
+  // refused with Git's own message, never shared.
+  assert!(git_in(&clone, &["switch", "-q", "new"]).0);
+  let message = refusal(switch("new", false, false)).await.unwrap_or_default();
+  assert!(message.contains("is already used by worktree"), "{message}");
+  assert!(git_in(&clone, &["checkout", "-q", "--detach"]).0);
 
   // A stock checkout gets the hint hook; a small one stays quiet (the hint
   // starts at a thousand files written).
@@ -779,7 +797,8 @@ async fn what_a_switch_changes_behind_the_kernel_is_visible_when_it_returns() {
     })
   };
 
-  // `docs` is absent at the root on main, as are the refs the switches add.
+  // `docs` is absent at the root on main, as is the ref `-c` adds; `old` is
+  // the clone's branch, which a worktree of it shares.
   let (guide, new_rs, head, branch, old, fresh, status) = look(ws.clone()).await;
   assert_eq!(guide, None);
   assert!(new_rs);
@@ -787,7 +806,7 @@ async fn what_a_switch_changes_behind_the_kernel_is_visible_when_it_returns() {
     (head.as_str(), branch.as_str()),
     (main.as_str(), "refs/heads/main")
   );
-  assert_eq!((old.as_str(), fresh.as_str()), ("", ""));
+  assert_eq!((old.as_str(), fresh.as_str()), (v1.as_str(), ""));
   assert_eq!(status, "");
 
   // A re-pin: the merged view moves (a name appears at the root, one goes),
@@ -805,7 +824,7 @@ async fn what_a_switch_changes_behind_the_kernel_is_visible_when_it_returns() {
   assert!(!new_rs, "a name the new pin removes");
   assert_eq!(head, v1);
   assert_eq!(branch, "refs/heads/old");
-  assert_eq!(old, v1, "a ref Git had found absent");
+  assert_eq!(old, v1, "the clone's branch, unmoved");
   assert_eq!(status, "");
 
   // The HEAD-only path: a new branch where HEAD is, no re-pin.
@@ -884,15 +903,17 @@ async fn the_operation_log_records_each_request_with_its_name_process_and_user()
 }
 
 /// `gfs remove`'s guard: a workspace reports exactly the work that would die
-/// with it -- uncommitted edits, then a commit no remote-tracking ref reaches --
-/// and nothing once that commit is pushed. Unmounted, its working tree cannot
-/// be read, so it never reports clean.
+/// with it. Its branches are the clone's, so a commit on one is saved the
+/// moment it is made; uncommitted edits and a detached commit no ref reaches
+/// are not. Unmounted, its working tree cannot be read, so it never reports
+/// clean.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_workspace_reports_the_work_that_exists_only_in_it() {
   use gfs_mount::unsaved::{unsaved_work, UnpushedRef};
 
   let job = Job::local("basic", "main").await;
   let ws = job.workspace.clone();
+  let clone = job.clone.clone().unwrap();
   on_fs(move || {
     let clean = unsaved_work(&ws, true).unwrap();
     assert!(clean.is_empty(), "{clean:?}");
@@ -902,32 +923,88 @@ async fn a_workspace_reports_the_work_that_exists_only_in_it() {
     assert_eq!(edited.changes, Some(vec!["?? NOTES.md".to_owned()]));
     assert!(edited.unpushed.is_empty(), "{edited:?}");
 
-    for args in [
-      &["switch", "-q", "-c", "feature"][..],
-      &["add", "-A"],
-      &["commit", "-q", "-m", "only here"],
-    ] {
+    let git = |args: &[&str]| {
       let (ok, out) = git_in(&ws, args);
       assert!(ok, "git {args:?}: {out}");
-    }
+    };
+    git(&["switch", "-q", "-c", "feature"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "on a branch"]);
     let committed = unsaved_work(&ws, true).unwrap();
+    assert!(committed.is_empty(), "{committed:?}");
+    assert!(
+      git_in(&clone, &["rev-parse", "--verify", "-q", "feature"]).0,
+      "the commit is on the clone's branch"
+    );
+
+    git(&["switch", "-q", "--detach"]);
+    std::fs::write(ws.join("NOTES.md"), b"detached\n").unwrap();
+    git(&["commit", "-q", "-am", "on no branch"]);
+    let detached = unsaved_work(&ws, true).unwrap();
     assert_eq!(
-      committed.unpushed,
+      detached.unpushed,
       vec![UnpushedRef {
-        name: "refs/heads/feature".to_owned(),
+        name: "HEAD".to_owned(),
         commits: 1
       }]
     );
-    assert_eq!(committed.changes, Some(vec![]));
 
     let unmounted = unsaved_work(&ws, false).unwrap();
     assert_eq!(unmounted.changes, None);
     assert!(!unmounted.is_empty());
+  })
+  .await;
+}
 
-    let (ok, out) = git_in(&ws, &["push", "-q", "local", "feature"]);
-    assert!(ok, "{out}");
-    let pushed = unsaved_work(&ws, true).unwrap();
-    assert!(pushed.is_empty(), "{pushed:?}");
+/// A branch the clone has checked out is mounted detached at its tip, as
+/// `git worktree add --detach` would: Git keeps one branch in one worktree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_checked_out_in_the_clone_is_mounted_detached() {
+  let clone_dir = tempfile::tempdir().unwrap();
+  let clone = clone_dir.path().join("clone");
+  Job::clone_fixture("basic", &clone);
+  assert!(git_in(&clone, &["switch", "-q", "main"]).0);
+  let job = Job::local_from(&clone, "main", tempfile::tempdir().unwrap()).await;
+  let ws = job.workspace.clone();
+  let (branch, head) = on_fs(move || {
+    (
+      git_in(&ws, &["symbolic-ref", "-q", "HEAD"]),
+      git_in(&ws, &["rev-parse", "HEAD"]).1,
+    )
+  })
+  .await;
+  assert!(!branch.0, "HEAD names a branch: {}", branch.1);
+  assert_eq!(head, git_in(&clone, &["rev-parse", "main"]).1);
+}
+
+/// A workspace mounted before the worktree layout keeps its self-contained
+/// `.git` (ADR 0011): own refs and loose objects, the clone borrowed through
+/// `alternates`, and the clone reached as the `local` remote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workspace_with_a_self_contained_git_keeps_that_layout() {
+  let job = Job::local_self_contained("basic", "main").await;
+  let ws = job.workspace.clone();
+  let clone = job.clone.clone().unwrap();
+  on_fs(move || {
+    assert!(ws.join(".git").is_dir());
+    let alternates = std::fs::read_to_string(ws.join(".git/objects/info/alternates")).unwrap();
+    assert_eq!(
+      std::path::Path::new(alternates.trim()),
+      clone.canonicalize().unwrap().join(".git/objects")
+    );
+    std::fs::write(ws.join("NOTES.md"), b"old layout\n").unwrap();
+    for args in [
+      &["add", "-A"][..],
+      &["commit", "-q", "-m", "old layout"],
+      &["push", "-q", "local", "HEAD:refs/heads/from-old"],
+    ] {
+      let (ok, out) = git_in(&ws, args);
+      assert!(ok, "git {args:?}: {out}");
+    }
+    assert_eq!(
+      git_in(&clone, &["show", "from-old:NOTES.md"]).1,
+      "old layout\n"
+    );
   })
   .await;
 }

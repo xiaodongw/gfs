@@ -118,10 +118,7 @@ async fn a_written_file_reaches_the_journal_without_fsync() {
   let report = job.daemon.inspect();
   job.host.shutdown().await;
   let journal = gfs_overlay::Journal::open(
-    &job
-      .state_dir
-      .join("overlay")
-      .join(gfs_overlay::journal::OVERLAY_DB_FILE),
+    &job.overlay_dir().join(gfs_overlay::journal::OVERLAY_DB_FILE),
     &gfs_overlay::Binding {
       repository_id: report.repository_id.clone(),
       base_commit: report.commit.clone(),
@@ -183,8 +180,9 @@ async fn an_unlinked_or_replaced_file_stays_readable_through_its_descriptor() {
 async fn a_git_file_renamed_over_keeps_serving_its_old_bytes() {
   // Blocker (d): Git's lockfile protocol renames over a file another process
   // may hold (gitstatusd maps `.git/index`); read by path, the old inode
-  // would serve the new file's bytes.
-  let job = Job::local("basic", "main").await;
+  // would serve the new file's bytes. Only a self-contained `.git` is served
+  // through the mount; a worktree's git dir is in the clone.
+  let job = Job::local_self_contained("basic", "main").await;
   assert_mode(&job);
   let ws = job.workspace.clone();
   on_fs(move || {

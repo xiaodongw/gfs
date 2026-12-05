@@ -63,6 +63,12 @@ use crate::odb::{BlockStore, OdbViewStats, ViewCounters};
 pub const GIT_DIR_NAME: &str = ".git";
 /// Where all GFS state lives, under the real git dir: `.git/gfs`.
 pub const STATE_SUBDIR: &str = "gfs";
+/// Where a local-mode linked worktree (`crate::worktree`) keeps its overlay:
+/// in the folder under the mount point, beside the gitfile, never served by
+/// the mount. The overlay holds every file the workspace writes, so it stays
+/// on the disk the user put the workspace on -- the clone's disk only holds
+/// what a native worktree's would, Git's admin files and the index.
+pub const OVERLAY_HOME: &str = ".gfs";
 /// The projection's place inside the git dir, relative to `.git`.
 pub const ODB_REL: &str = "gfs/objects";
 /// What `objects/info/alternates` holds. Relative, resolved by Git against
@@ -273,6 +279,10 @@ impl OdbTree {
 /// which commit the tree shows, not where the git dir lives.
 pub struct GitPassthrough {
   handle: Arc<GitDirHandle>,
+  /// What `.git` itself is: a directory, or the gitfile of a local-mode
+  /// linked worktree (`crate::worktree`), which is all the mount serves of
+  /// its git dir.
+  root_kind: fuser::FileType,
   /// `None` in local mode: the workspace borrows the clone's object store
   /// through an absolute `alternates` and presents no projection at all.
   store: Option<Arc<BlockStore>>,
@@ -336,12 +346,22 @@ pub fn in_object_namespace(git_relative_dir: &[u8]) -> bool {
 impl GitPassthrough {
   pub fn new(handle: Arc<GitDirHandle>, store: Option<Arc<BlockStore>>) -> GitPassthrough {
     let odb = store.as_ref().map(|store| OdbTree::build(&store.listing()));
+    let root_kind = std::fs::metadata(&handle.root)
+      .map(|md| GitMeta::of(&md).kind)
+      .unwrap_or(fuser::FileType::Directory);
     GitPassthrough {
       handle,
+      root_kind,
       store,
       odb,
       counters: Arc::new(ViewCounters::default()),
     }
+  }
+
+  /// What the root's `.git` entry is, for the listing that names it before
+  /// anything has looked it up.
+  pub fn root_kind(&self) -> fuser::FileType {
+    self.root_kind
   }
 
   pub fn handle(&self) -> &Arc<GitDirHandle> {

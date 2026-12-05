@@ -31,12 +31,20 @@ use gfs_types::{LeaseState, Timestamp};
 pub const MOUNT_STATE_FILE: &str = "mount.json";
 pub const CONTROL_SOCKET_FILE: &str = "control.sock";
 
-/// Where a workspace keeps its state (ADR 0011): inside the folder, under the
-/// real git dir, at `<workspace>/.git/gfs`.
+/// Where a workspace keeps its state: under its git dir, at `<git dir>/gfs`.
+/// See [`git_dir_for_workspace`].
 pub fn state_dir_for_workspace(workspace: &Path) -> PathBuf {
-  workspace
-    .join(crate::passthrough::GIT_DIR_NAME)
-    .join(crate::passthrough::STATE_SUBDIR)
+  git_dir_for_workspace(workspace).join(crate::passthrough::STATE_SUBDIR)
+}
+
+/// A workspace's git dir: the admin directory its gitfile names when it is a
+/// local-mode worktree of its clone (`crate::worktree`), otherwise the real
+/// `<workspace>/.git` inside the folder (ADR 0011). Read from the folder, so
+/// it answers with nothing mounted; from inside the serving daemon, ask the
+/// mount instead -- this path would read through its own mount.
+pub fn git_dir_for_workspace(workspace: &Path) -> PathBuf {
+  crate::worktree::gitfile_target(workspace)
+    .unwrap_or_else(|| workspace.join(crate::passthrough::GIT_DIR_NAME))
 }
 
 /// The per-user runtime directory sockets live in.

@@ -162,6 +162,12 @@ impl Registry {
 /// to everything, including the read of its own record; it is detached first,
 /// the way the next mount over it would detach it anyway.
 pub fn recorded(workspace: &Path) -> Result<Option<MountState>, GfsError> {
+  // Detached before the git dir is resolved: a local-mode workspace's `.git`
+  // is a gitfile naming it, and reading that through a dead mount fails too.
+  let dotgit = workspace.join(crate::passthrough::GIT_DIR_NAME);
+  if std::fs::symlink_metadata(&dotgit).is_err_and(|e| e.raw_os_error() == Some(libc::ENOTCONN)) {
+    crate::mount::detach(workspace);
+  }
   let state_dir = state_dir_for_workspace(workspace);
   let path = MountState::path(&state_dir);
   let probe = match std::fs::metadata(&path) {
